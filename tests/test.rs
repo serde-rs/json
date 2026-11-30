@@ -1125,6 +1125,16 @@ fn test_parse_string() {
             "invalid unicode code point at line 1 column 4",
         ),
         (
+            &[b'"', 159, b'\\', b'u', b'0', b'0', b'4', b'1', b'"'],
+            "invalid unicode code point at line 1 column 2",
+        ),
+        (
+            &[
+                b'"', 0xE2, 0x80, b'\\', b'u', b'0', b'0', b'4', b'1', 0x91, b'"',
+            ],
+            "invalid unicode code point at line 1 column 2",
+        ),
+        (
             &[b'"', b'\\', b'u', 48, 48, 51],
             "EOF while parsing a string at line 1 column 6",
         ),
@@ -1167,6 +1177,38 @@ fn test_parse_string() {
         ("\"\\uAB12\"", "\u{AB12}".to_owned()),
         ("\"\\uD83C\\uDF95\"", "\u{1F395}".to_owned()),
     ]);
+}
+
+#[test]
+fn test_invalid_utf8_position_after_escape() {
+    // Invalid UTF-8 byte followed by escape sequences. The error points just
+    // past the invalid byte, unaffected by escapes occurring later in the
+    // same string.
+    let j = [b'"', 159, b'\\', b'u', b'0', b'0', b'4', b'1', b'"'];
+    let err = from_reader::<_, String>(io::Cursor::new(j)).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "invalid unicode code point at line 1 column 2",
+    );
+
+    // A multi-byte character split by an escape sequence is reported at the
+    // position of its leading byte.
+    let j = [
+        b'"', 0xE2, 0x80, b'\\', b'u', b'0', b'0', b'4', b'1', 0x91, b'"',
+    ];
+    let err = from_reader::<_, String>(io::Cursor::new(j)).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "invalid unicode code point at line 1 column 2",
+    );
+
+    // Escape sequences before the invalid byte keep pointing at it.
+    let j = [b'"', b'\\', b'n', 159, 146, 150, b'"'];
+    let err = from_reader::<_, String>(io::Cursor::new(j)).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "invalid unicode code point at line 1 column 4",
+    );
 }
 
 #[test]

@@ -229,6 +229,9 @@ where
         T: 's,
         F: FnOnce(&'s Self, &'s [u8]) -> Result<T>,
     {
+        // Index in the scratch space where the bytes of the raw segment that
+        // started after the most recent escape sequence begin.
+        let mut segment_start = 0;
         loop {
             let ch = tri!(next_or_eof(self));
             if !is_escape(ch, true) {
@@ -240,7 +243,23 @@ where
                     return result(self, scratch);
                 }
                 b'\\' => {
+                    if validate {
+                        if let Err(err) = str::from_utf8(&scratch[segment_start..]) {
+                            // Bytes between the start of the segment and the
+                            // first invalid one are counted from the reader's
+                            // current position, which is just past the
+                            // backslash.
+                            let back = (scratch.len() - segment_start) - err.valid_up_to();
+                            let position = self.position();
+                            return Err(Error::syntax(
+                                ErrorCode::InvalidUnicodeCodePoint,
+                                position.line,
+                                position.column.saturating_sub(back),
+                            ));
+                        }
+                    }
                     tri!(parse_escape(self, validate, scratch));
+                    segment_start = scratch.len();
                 }
                 _ => {
                     if validate {
@@ -552,6 +571,20 @@ impl<'a> SliceRead<'a> {
                 }
                 b'\\' => {
                     scratch.extend_from_slice(&self.slice[start..self.index]);
+                    if validate {
+                        if let Err(err) = str::from_utf8(&self.slice[start..self.index]) {
+                            let at = cmp::min(
+                                start.saturating_add(err.valid_up_to()).saturating_add(1),
+                                self.slice.len(),
+                            );
+                            let position = self.position_of_index(at);
+                            return Err(Error::syntax(
+                                ErrorCode::InvalidUnicodeCodePoint,
+                                position.line,
+                                position.column,
+                            ));
+                        }
+                    }
                     self.index += 1;
                     tri!(parse_escape(self, validate, scratch));
                     start = self.index;
