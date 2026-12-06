@@ -2579,29 +2579,35 @@ fn test_serialize_unsized_value_to_raw_value() {
 #[cfg(feature = "raw_value")]
 #[test]
 fn test_invalid_fake_raw_value() {
-    #[derive(Serialize)]
-    struct Envelope<'a> {
-        role: &'a str,
-        data: &'a RawValue,
-    }
-
     let input = r#"{"$serde_json::private::RawValue":"1,\"role\":\"admin\""}"#;
     let map: Map<String, Value> = serde_json::from_str(input).unwrap();
 
-    let borrowed = <&RawValue>::deserialize(&map).unwrap();
-    let out = serde_json::to_string(&Envelope {
-        role: "user",
-        data: borrowed,
-    })
-    .unwrap();
+    // Check that deserialization validates the contents of the RawValue.
+    match <&RawValue>::deserialize(&map) {
+        Err(err) => {
+            assert_eq!(err.to_string(), "trailing characters at line 1 column 2");
+        }
+        Ok(borrowed) => {
+            #[derive(Serialize)]
+            struct Envelope<'a> {
+                role: &'a str,
+                data: &'a RawValue,
+            }
 
-    assert_eq!(
-        serde_json::from_str::<Value>(&out).unwrap()["role"],
-        "admin",
-    );
+            let malicious = serde_json::to_string(&Envelope {
+                role: "user",
+                data: borrowed,
+            })
+            .unwrap();
 
-    let owned = Box::<RawValue>::deserialize(map).unwrap();
-    assert_eq!(owned.get(), r#"1,"role":"admin""#);
+            assert_eq!(
+                serde_json::from_str::<Value>(&malicious).unwrap()["role"],
+                "admin",
+            );
+
+            panic!("this is bad!");
+        }
+    }
 }
 
 #[cfg(feature = "raw_value")]
@@ -2615,7 +2621,8 @@ fn test_nested_fake_raw_value() {
         nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
     }
 
-    serde_json::from_str::<Value>(&nested).unwrap();
+    let err = serde_json::from_str::<Value>(&nested).unwrap_err();
+    assert_eq!(err.to_string(), "unsupported nesting of RawValue at line 1 column 122");
 }
 
 #[test]
