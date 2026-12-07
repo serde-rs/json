@@ -2576,6 +2576,7 @@ fn test_serialize_unsized_value_to_raw_value() {
     );
 }
 
+// Regression test for https://github.com/serde-rs/json/issues/1382
 #[cfg(feature = "raw_value")]
 #[test]
 fn test_invalid_fake_raw_value() {
@@ -2610,6 +2611,7 @@ fn test_invalid_fake_raw_value() {
     }
 }
 
+// Regression test for https://github.com/serde-rs/json/issues/1383
 #[cfg(feature = "raw_value")]
 #[test]
 fn test_nested_fake_raw_value() {
