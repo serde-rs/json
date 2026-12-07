@@ -876,6 +876,30 @@ fn test_negative_zero_value() {
 }
 
 #[test]
+fn test_f64_overflow_boundary() {
+    for input in [
+        "1.7976931348623158e308",
+        "-1.7976931348623158e308",
+        "179769313486231580000e288",
+        "1.7976931348623158079e308",
+        "1.79769313486231580793e308",
+    ] {
+        assert_eq!(
+            from_str::<f64>(input).unwrap(),
+            input.parse::<f64>().unwrap()
+        );
+    }
+    for input in [
+        "1.79769313486231581e308",
+        "-1.7976931348623159e308",
+        "1.79769313486231580794e308",
+        "1797693134862315807938e287",
+    ] {
+        assert!(from_str::<f64>(input).is_err());
+    }
+}
+
+#[test]
 fn test_parse_f64() {
     test_parse_ok(vec![
         ("0.0", 0.0f64),
