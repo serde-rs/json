@@ -1153,10 +1153,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
                 Some(frame) => (false, frame),
                 None => match enclosing.take() {
                     Some(frame) => (true, frame),
-                    None => match self.scratch.pop() {
-                        Some(frame) => (true, frame),
-                        None => return Ok(()),
-                    },
+                    None => return Ok(()),
                 },
             };
 
