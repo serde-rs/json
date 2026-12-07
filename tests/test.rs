@@ -33,7 +33,7 @@ use serde::ser::{self, SerializeMap, SerializeSeq, Serializer};
 use serde::{Deserialize, Serialize};
 use serde_bytes::{ByteBuf, Bytes};
 #[cfg(feature = "raw_value")]
-use serde_json::value::RawValue;
+use serde_json::value::{Map, RawValue};
 use serde_json::{
     from_reader, from_slice, from_str, from_value, json, to_string, to_string_pretty, to_value,
     to_vec, Deserializer, Number, Value,
@@ -2574,6 +2574,34 @@ fn test_serialize_unsized_value_to_raw_value() {
         serde_json::value::to_raw_value("foobar").unwrap().get(),
         r#""foobar""#,
     );
+}
+
+#[cfg(feature = "raw_value")]
+#[test]
+fn test_invalid_fake_raw_value() {
+    #[derive(Serialize)]
+    struct Envelope<'a> {
+        role: &'a str,
+        data: &'a RawValue,
+    }
+
+    let input = r#"{"$serde_json::private::RawValue":"1,\"role\":\"admin\""}"#;
+    let map: Map<String, Value> = serde_json::from_str(input).unwrap();
+
+    let borrowed = <&RawValue>::deserialize(&map).unwrap();
+    let out = serde_json::to_string(&Envelope {
+        role: "user",
+        data: borrowed,
+    })
+    .unwrap();
+
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["role"],
+        "admin",
+    );
+
+    let owned = Box::<RawValue>::deserialize(map).unwrap();
+    assert_eq!(owned.get(), r#"1,"role":"admin""#);
 }
 
 #[cfg(feature = "raw_value")]
