@@ -2576,6 +2576,20 @@ fn test_serialize_unsized_value_to_raw_value() {
     );
 }
 
+#[cfg(feature = "raw_value")]
+#[test]
+fn test_nested_fake_raw_value() {
+    let mut nested = "1".to_string();
+    for _ in 0..3 {
+        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+    }
+
+    serde_json::from_str::<Value>(&nested).unwrap();
+}
+
 #[test]
 fn test_borrow_in_map_key() {
     #[derive(Deserialize, Debug)]
