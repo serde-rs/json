@@ -648,8 +648,15 @@ impl<'de, R: Read<'de>> Deserializer<R> {
                 Some(&pow) => {
                     if exponent >= 0 {
                         f *= pow;
-                        if f.is_infinite() {
-                            return Err(self.error(ErrorCode::NumberOutOfRange));
+                        if f >= f64::MAX {
+                            // Rounding the significand and power separately can
+                            // move the product across the overflow boundary.
+                            // floor((2^1024 - 2^970) / 10^289) fits in u64.
+                            if significand > MAX_FINITE_PREFIX / 10u64.pow((exponent - 289) as u32)
+                            {
+                                return Err(self.error(ErrorCode::NumberOutOfRange));
+                            }
+                            f = f64::MAX;
                         }
                     } else {
                         f /= pow;
@@ -711,10 +718,62 @@ impl<'de, R: Read<'de>> Deserializer<R> {
         }
     }
 
+    // Only this prefix can straddle the overflow midpoint when we discard
+    // digits beyond u64. Compare the remaining digits of 2^1024 - 2^970
+    // until the first difference. A tie rounds to infinity.
+    #[cfg(not(feature = "float_roundtrip"))]
+    #[cold]
+    fn parse_boundary_digits(
+        &mut self,
+        positive: bool,
+        mut exponent: i32,
+        mut integer: bool,
+    ) -> Result<f64> {
+        let tail = b"37289714053034150799341327100378269361737789804449682927647509466490\
+            17977587207096330286416692887910946555547851940402630657488671505820\
+            68190890200070838367627385484581771153176447573027006985557136695962\
+            28429148198608349364752927190741684443655107043427115596995080930428\
+            80177904174497792";
+        let mut remaining = &tail[..];
+        let mut round_up = false;
+        loop {
+            match tri!(self.peek_or_null()) {
+                c @ b'0'..=b'9' => {
+                    self.eat_char();
+                    if integer {
+                        exponent += 1;
+                    }
+                    if let Some((&digit, rest)) = remaining.split_first() {
+                        round_up = c > digit || (c == digit && rest.is_empty());
+                        remaining = if c == digit { rest } else { &[] };
+                    }
+                }
+                b'.' if integer => {
+                    self.eat_char();
+                    integer = false;
+                    match tri!(self.peek()) {
+                        Some(b'0'..=b'9') => {}
+                        Some(_) => return Err(self.peek_error(ErrorCode::InvalidNumber)),
+                        None => return Err(self.peek_error(ErrorCode::EofWhileParsingValue)),
+                    }
+                }
+                _ => break,
+            }
+        }
+        let significand = MAX_FINITE_PREFIX + u64::from(round_up);
+        match tri!(self.peek_or_null()) {
+            b'e' | b'E' => self.parse_exponent(positive, significand, exponent),
+            _ => self.f64_from_parts(positive, significand, exponent),
+        }
+    }
+
     #[cfg(not(feature = "float_roundtrip"))]
     #[cold]
     #[inline(never)]
     fn parse_long_integer(&mut self, positive: bool, significand: u64) -> Result<f64> {
+        if significand == MAX_FINITE_PREFIX {
+            return self.parse_boundary_digits(positive, 0, true);
+        }
         let mut exponent = 0;
         loop {
             match tri!(self.peek_or_null()) {
@@ -840,8 +899,9 @@ impl<'de, R: Read<'de>> Deserializer<R> {
         significand: u64,
         exponent: i32,
     ) -> Result<f64> {
-        // The next multiply/add would overflow, so just ignore all further
-        // digits.
+        if significand == MAX_FINITE_PREFIX {
+            return self.parse_boundary_digits(positive, exponent, false);
+        }
         while let b'0'..=b'9' = tri!(self.peek_or_null()) {
             self.eat_char();
         }
@@ -1420,6 +1480,9 @@ impl FromStr for Number {
             .map(Into::into)
     }
 }
+
+#[cfg(not(feature = "float_roundtrip"))]
+const MAX_FINITE_PREFIX: u64 = 17_976_931_348_623_158_079;
 
 #[cfg(not(feature = "float_roundtrip"))]
 static POW10: [f64; 309] = [
