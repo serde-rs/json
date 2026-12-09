@@ -2627,6 +2627,56 @@ fn test_nested_fake_raw_value() {
     assert_eq!(err.to_string(), "unsupported nesting of RawValue at line 1 column 122");
 }
 
+// Regression test for https://github.com/serde-rs/json/issues/1387
+#[cfg(feature = "raw_value")]
+#[test]
+fn test_borrowed_raw_value_single_scan_validation() {
+    let input = br#"{"message":"ready","context":{"nodes":[1,2,3]}}"#;
+    let fields: BTreeMap<&str, &RawValue> = serde_json::from_slice(input).unwrap();
+    assert_eq!(fields["message"].get(), r#""ready""#);
+    assert_eq!(fields["context"].get(), r#"{"nodes":[1,2,3]}"#);
+
+    let boxed: BTreeMap<&str, Box<RawValue>> = serde_json::from_slice(input).unwrap();
+    assert_eq!(boxed["context"].get(), r#"{"nodes":[1,2,3]}"#);
+
+    assert_eq!(
+        serde_json::from_str::<&RawValue>("  42  ").unwrap().get(),
+        "42"
+    );
+
+    let nested_input = r#"  {"$serde_json::private::RawValue":"1"}"#;
+    let err = serde_json::from_str::<&RawValue>(nested_input).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "unsupported nesting of RawValue at line 1 column 4"
+    );
+
+    let slice_err = serde_json::from_slice::<&RawValue>(nested_input.as_bytes()).unwrap_err();
+    assert_eq!(
+        slice_err.to_string(),
+        "unsupported nesting of RawValue at line 1 column 4"
+    );
+
+    let escaped_nested = r#"  {"\u0024serde_json::private::RawValue":"1"}"#;
+    let escaped_err = serde_json::from_slice::<&RawValue>(escaped_nested.as_bytes()).unwrap_err();
+    assert_eq!(
+        escaped_err.to_string(),
+        "unsupported nesting of RawValue at line 1 column 4"
+    );
+
+    let reader_err =
+        serde_json::from_reader::<_, Box<RawValue>>(nested_input.as_bytes()).unwrap_err();
+    assert_eq!(
+        reader_err.to_string(),
+        "unsupported nesting of RawValue at line 1 column 2"
+    );
+
+    let fake_ws: Map<String, Value> =
+        serde_json::from_str(r#"{"$serde_json::private::RawValue":" 1"}"#).unwrap();
+    assert!(<&RawValue>::deserialize(&fake_ws).is_err());
+    assert!(<Box<RawValue>>::deserialize(&fake_ws).is_err());
+}
+
 #[test]
 fn test_borrow_in_map_key() {
     #[derive(Deserialize, Debug)]

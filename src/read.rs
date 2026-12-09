@@ -103,6 +103,12 @@ pub trait Read<'de>: private::Sealed {
     where
         V: Visitor<'de>;
 
+    /// Returns whether the upcoming JSON string key (just past the opening
+    /// quote) matches the given ASCII token followed by a closing quote.
+    #[cfg(feature = "raw_value")]
+    #[doc(hidden)]
+    fn starts_with_ascii_token(&mut self, token: &str) -> bool;
+
     /// Whether StreamDeserializer::next needs to check the failed flag. True
     /// for IoRead, false for StrRead and SliceRead which can track failure by
     /// truncating their input slice to avoid the extra check on every next
@@ -423,6 +429,11 @@ where
         })
     }
 
+    #[cfg(feature = "raw_value")]
+    fn starts_with_ascii_token(&mut self, _token: &str) -> bool {
+        false
+    }
+
     const should_early_return_if_failed: bool = true;
 
     #[inline]
@@ -684,9 +695,41 @@ impl<'a> Read<'a> for SliceRead<'a> {
                 ));
             }
         };
+        #[cfg(feature = "std")]
+        let _guard = crate::raw::enter_validated_raw_value(raw);
         visitor.visit_map(BorrowedRawDeserializer {
             raw_value: Some(raw),
         })
+    }
+
+    #[cfg(feature = "raw_value")]
+    fn starts_with_ascii_token(&mut self, token: &str) -> bool {
+        let original_index = self.index;
+        let mut i = original_index;
+
+        for token_byte in token.bytes() {
+            let Some(&read_byte) = self.slice.get(i) else {
+                return false;
+            };
+            if read_byte == b'\\' {
+                if self.slice.get(i + 1) != Some(&b'u') {
+                    return false;
+                }
+                self.index = i + 2;
+                let escaped = self.decode_hex_escape();
+                self.index = original_index;
+                if escaped.ok() != Some(token_byte as u16) {
+                    return false;
+                }
+                i += 6;
+            } else if read_byte != token_byte {
+                return false;
+            } else {
+                i += 1;
+            }
+        }
+
+        self.slice.get(i) == Some(&b'"')
     }
 
     const should_early_return_if_failed: bool = false;
@@ -708,36 +751,6 @@ impl<'a> StrRead<'a> {
             #[cfg(feature = "raw_value")]
             data: s,
         }
-    }
-
-    #[cfg(feature = "raw_value")]
-    pub(crate) fn starts_with_ascii_token(&mut self, token: &str) -> bool {
-        let original_index = self.delegate.index;
-        let mut i = original_index;
-
-        for token_byte in token.bytes() {
-            let Some(&read_byte) = self.delegate.slice.get(i) else {
-                return false;
-            };
-            if read_byte == b'\\' {
-                if self.delegate.slice.get(i + 1) != Some(&b'u') {
-                    return false;
-                }
-                self.delegate.index = i + 2;
-                let escaped = self.decode_hex_escape();
-                self.delegate.index = original_index;
-                if escaped.ok() != Some(token_byte as u16) {
-                    return false;
-                }
-                i += 6;
-            } else if read_byte != token_byte {
-                return false;
-            } else {
-                i += 1;
-            }
-        }
-
-        self.delegate.slice.get(i) == Some(&b'"')
     }
 }
 
@@ -806,9 +819,16 @@ impl<'a> Read<'a> for StrRead<'a> {
         V: Visitor<'a>,
     {
         let raw = &self.data[self.delegate.raw_buffering_start_index..self.delegate.index];
+        #[cfg(feature = "std")]
+        let _guard = crate::raw::enter_validated_raw_value(raw);
         visitor.visit_map(BorrowedRawDeserializer {
             raw_value: Some(raw),
         })
+    }
+
+    #[cfg(feature = "raw_value")]
+    fn starts_with_ascii_token(&mut self, token: &str) -> bool {
+        self.delegate.starts_with_ascii_token(token)
     }
 
     const should_early_return_if_failed: bool = false;
@@ -882,6 +902,11 @@ where
         V: Visitor<'de>,
     {
         R::end_raw_buffering(self, visitor)
+    }
+
+    #[cfg(feature = "raw_value")]
+    fn starts_with_ascii_token(&mut self, token: &str) -> bool {
+        R::starts_with_ascii_token(self, token)
     }
 
     const should_early_return_if_failed: bool = R::should_early_return_if_failed;
