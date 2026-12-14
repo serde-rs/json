@@ -1746,6 +1746,32 @@ fn test_byte_buf_de() {
 }
 
 #[test]
+fn test_unicode_escape_boundaries() {
+    let escapes = r"\u007f\u0080\u07ff\u0800\ud7ff\ue000\uffff\ud800\udc00\udbff\udfff";
+    let decoded = "\u{7f}\u{80}\u{7ff}\u{800}\u{d7ff}\u{e000}\u{ffff}\u{10000}\u{10ffff}";
+    for len in 0..=17 {
+        let prefix = "x".repeat(len);
+        let json = format!("\"{}{}\"", prefix, escapes);
+        let expected = prefix + decoded;
+        assert_eq!(from_str::<String>(&json).unwrap(), expected);
+        assert_eq!(from_reader::<_, String>(json.as_bytes()).unwrap(), expected);
+        assert_eq!(
+            from_slice::<ByteBuf>(json.as_bytes()).unwrap(),
+            expected.as_bytes()
+        );
+    }
+}
+
+#[test]
+fn test_control_character_position_after_escape() {
+    for len in 0..=17 {
+        let json = format!("\n\"\\n{}\tmore text\"", "x".repeat(len));
+        let err = from_str::<String>(&json).unwrap_err();
+        assert_eq!((err.line(), err.column()), (2, len + 4));
+    }
+}
+
+#[test]
 fn test_byte_buf_de_invalid_surrogates() {
     let bytes = ByteBuf::from(vec![237, 160, 188]);
     let v: ByteBuf = from_str(r#""\ud83c""#).unwrap();

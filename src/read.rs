@@ -487,7 +487,7 @@ impl<'a> SliceRead<'a> {
         const STEP: usize = mem::size_of::<Chunk>();
         const ONE_BYTES: Chunk = Chunk::MAX / 255; // 0x0101...01
 
-        for chunk in rest.chunks_exact(STEP) {
+        for (index, chunk) in rest.chunks_exact(STEP).enumerate() {
             let chars = Chunk::from_le_bytes(chunk.try_into().unwrap());
             let contains_ctrl = chars.wrapping_sub(ONE_BYTES * 0x20) & !chars;
             let chars_quote = chars ^ (ONE_BYTES * Chunk::from(b'"'));
@@ -496,9 +496,7 @@ impl<'a> SliceRead<'a> {
             let contains_backslash = chars_backslash.wrapping_sub(ONE_BYTES) & !chars_backslash;
             let masked = (contains_ctrl | contains_quote | contains_backslash) & (ONE_BYTES << 7);
             if masked != 0 {
-                // SAFETY: chunk is in-bounds for slice
-                self.index = unsafe { chunk.as_ptr().offset_from(self.slice.as_ptr()) } as usize
-                    + masked.trailing_zeros() as usize / 8;
+                self.index += index * STEP + masked.trailing_zeros() as usize / 8;
                 return;
             }
         }
@@ -977,7 +975,6 @@ fn parse_escape<'de, R: Read<'de>>(
 
 /// Parses a JSON \u escape and appends it into the scratch space. Assumes `\u`
 /// has just been read.
-#[cold]
 fn parse_unicode_escape<'de, R: Read<'de>>(
     read: &mut R,
     validate: bool,
@@ -1053,51 +1050,23 @@ fn parse_unicode_escape<'de, R: Read<'de>>(
     }
 }
 
-/// Adds a WTF-8 codepoint to the end of the buffer. This is a more efficient
-/// implementation of String::push. The codepoint may be a surrogate.
+/// Append a WTF-8 code point, including lone surrogates in byte strings.
 #[inline]
 fn push_wtf8_codepoint(n: u32, scratch: &mut Vec<u8>) {
-    if n < 0x80 {
-        scratch.push(n as u8);
-        return;
-    }
-
-    scratch.reserve(4);
-
-    // SAFETY: After the `reserve` call, `scratch` has at least 4 bytes of
-    // allocated but uninitialized memory after its last initialized byte, which
-    // is where `ptr` points. All reachable match arms write `encoded_len` bytes
-    // to that region and update the length accordingly, and `encoded_len` is
-    // always <= 4.
-    unsafe {
-        let ptr = scratch.as_mut_ptr().add(scratch.len());
-
-        let encoded_len = match n {
-            0..=0x7F => unreachable!(),
-            0x80..=0x7FF => {
-                ptr.write(((n >> 6) & 0b0001_1111) as u8 | 0b1100_0000);
-                2
-            }
-            0x800..=0xFFFF => {
-                ptr.write(((n >> 12) & 0b0000_1111) as u8 | 0b1110_0000);
-                ptr.add(1)
-                    .write(((n >> 6) & 0b0011_1111) as u8 | 0b1000_0000);
-                3
-            }
-            0x1_0000..=0x10_FFFF => {
-                ptr.write(((n >> 18) & 0b0000_0111) as u8 | 0b1111_0000);
-                ptr.add(1)
-                    .write(((n >> 12) & 0b0011_1111) as u8 | 0b1000_0000);
-                ptr.add(2)
-                    .write(((n >> 6) & 0b0011_1111) as u8 | 0b1000_0000);
-                4
-            }
-            0x11_0000.. => unreachable!(),
-        };
-        ptr.add(encoded_len - 1)
-            .write((n & 0b0011_1111) as u8 | 0b1000_0000);
-
-        scratch.set_len(scratch.len() + encoded_len);
+    let continuation = |shift: u32| ((n >> shift) & 0x3f) as u8 | 0x80;
+    match n {
+        0..=0x7f => scratch.push(n as u8),
+        0x80..=0x7ff => scratch.extend_from_slice(&[0xc0 | (n >> 6) as u8, continuation(0)]),
+        0x800..=0xffff => {
+            scratch.extend_from_slice(&[0xe0 | (n >> 12) as u8, continuation(6), continuation(0)]);
+        }
+        0x1_0000..=0x10_ffff => scratch.extend_from_slice(&[
+            0xf0 | (n >> 18) as u8,
+            continuation(12),
+            continuation(6),
+            continuation(0),
+        ]),
+        _ => unreachable!(),
     }
 }
 
