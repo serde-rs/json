@@ -404,7 +404,7 @@ impl<'de, R: Read<'de>, S: Scratch> Deserializer<R, S> {
 
         tri!(self.scan_integer128());
 
-        let value = match self.scanned_integer128().parse() {
+        let value = match self.scanned_number().parse() {
             Ok(int) => visitor.visit_i128(int),
             Err(_) => {
                 return Err(self.error(ErrorCode::NumberOutOfRange));
@@ -434,7 +434,7 @@ impl<'de, R: Read<'de>, S: Scratch> Deserializer<R, S> {
         self.scratch.clear();
         tri!(self.scan_integer128());
 
-        let value = match self.scanned_integer128().parse() {
+        let value = match self.scanned_number().parse() {
             Ok(int) => visitor.visit_u128(int),
             Err(_) => {
                 return Err(self.error(ErrorCode::NumberOutOfRange));
@@ -470,8 +470,9 @@ impl<'de, R: Read<'de>, S: Scratch> Deserializer<R, S> {
         }
     }
 
-    fn scanned_integer128(&self) -> &str {
-        // SAFETY: scan_integer128 and its callers push only ASCII.
+    /// The number text scanned into the scratch space.
+    fn scanned_number(&self) -> &str {
+        // SAFETY: number scanning that returns `Ok` leaves only ASCII.
         unsafe { str::from_utf8_unchecked(&self.scratch) }
     }
 
@@ -974,28 +975,29 @@ impl<'de, R: Read<'de>, S: Scratch> Deserializer<R, S> {
 
     #[cfg(feature = "arbitrary_precision")]
     fn parse_any_number(&mut self, positive: bool) -> Result<ParserNumber> {
-        let mut buf = String::with_capacity(16);
+        self.scratch.clear();
         if !positive {
-            buf.push('-');
+            self.scratch.push(b'-');
         }
-        tri!(self.scan_integer(&mut buf));
+        tri!(self.scan_integer());
+        let number = self.scanned_number();
         if positive {
-            if let Ok(unsigned) = buf.parse() {
+            if let Ok(unsigned) = number.parse() {
                 return Ok(ParserNumber::U64(unsigned));
             }
-        } else if buf != "-0" {
-            if let Ok(signed) = buf.parse() {
+        } else if number != "-0" {
+            if let Ok(signed) = number.parse() {
                 return Ok(ParserNumber::I64(signed));
             }
         }
-        Ok(ParserNumber::String(buf))
+        Ok(ParserNumber::String(String::from(number)))
     }
 
     #[cfg(feature = "arbitrary_precision")]
-    fn scan_or_eof(&mut self, buf: &mut String) -> Result<u8> {
+    fn scan_or_eof(&mut self) -> Result<u8> {
         match tri!(self.next_char()) {
             Some(b) => {
-                buf.push(b as char);
+                self.scratch.push(b);
                 Ok(b)
             }
             None => Err(self.error(ErrorCode::EofWhileParsingValue)),
@@ -1003,23 +1005,23 @@ impl<'de, R: Read<'de>, S: Scratch> Deserializer<R, S> {
     }
 
     #[cfg(feature = "arbitrary_precision")]
-    fn scan_integer(&mut self, buf: &mut String) -> Result<()> {
-        match tri!(self.scan_or_eof(buf)) {
+    fn scan_integer(&mut self) -> Result<()> {
+        match tri!(self.scan_or_eof()) {
             b'0' => {
                 // There can be only one leading '0'.
                 match tri!(self.peek_or_null()) {
                     b'0'..=b'9' => Err(self.peek_error(ErrorCode::InvalidNumber)),
-                    _ => self.scan_number(buf),
+                    _ => self.scan_number(),
                 }
             }
             b'1'..=b'9' => loop {
                 match tri!(self.peek_or_null()) {
                     c @ b'0'..=b'9' => {
                         self.eat_char();
-                        buf.push(c as char);
+                        self.scratch.push(c);
                     }
                     _ => {
-                        return self.scan_number(buf);
+                        return self.scan_number();
                     }
                 }
             },
@@ -1028,23 +1030,23 @@ impl<'de, R: Read<'de>, S: Scratch> Deserializer<R, S> {
     }
 
     #[cfg(feature = "arbitrary_precision")]
-    fn scan_number(&mut self, buf: &mut String) -> Result<()> {
+    fn scan_number(&mut self) -> Result<()> {
         match tri!(self.peek_or_null()) {
-            b'.' => self.scan_decimal(buf),
-            b'e' | b'E' => self.scan_exponent(buf),
+            b'.' => self.scan_decimal(),
+            b'e' | b'E' => self.scan_exponent(),
             _ => Ok(()),
         }
     }
 
     #[cfg(feature = "arbitrary_precision")]
-    fn scan_decimal(&mut self, buf: &mut String) -> Result<()> {
+    fn scan_decimal(&mut self) -> Result<()> {
         self.eat_char();
-        buf.push('.');
+        self.scratch.push(b'.');
 
         let mut at_least_one_digit = false;
         while let c @ b'0'..=b'9' = tri!(self.peek_or_null()) {
             self.eat_char();
-            buf.push(c as char);
+            self.scratch.push(c);
             at_least_one_digit = true;
         }
 
@@ -1056,32 +1058,32 @@ impl<'de, R: Read<'de>, S: Scratch> Deserializer<R, S> {
         }
 
         match tri!(self.peek_or_null()) {
-            b'e' | b'E' => self.scan_exponent(buf),
+            b'e' | b'E' => self.scan_exponent(),
             _ => Ok(()),
         }
     }
 
     #[cfg(feature = "arbitrary_precision")]
-    fn scan_exponent(&mut self, buf: &mut String) -> Result<()> {
+    fn scan_exponent(&mut self) -> Result<()> {
         self.eat_char();
-        buf.push('e');
+        self.scratch.push(b'e');
 
         match tri!(self.peek_or_null()) {
             b'+' => {
                 self.eat_char();
-                buf.push('+');
+                self.scratch.push(b'+');
             }
             b'-' => {
                 self.eat_char();
-                buf.push('-');
+                self.scratch.push(b'-');
             }
             _ => {
-                buf.push('+');
+                self.scratch.push(b'+');
             }
         }
 
         // Make sure a digit follows the exponent place.
-        match tri!(self.scan_or_eof(buf)) {
+        match tri!(self.scan_or_eof()) {
             b'0'..=b'9' => {}
             _ => {
                 return Err(self.error(ErrorCode::InvalidNumber));
@@ -1090,7 +1092,7 @@ impl<'de, R: Read<'de>, S: Scratch> Deserializer<R, S> {
 
         while let c @ b'0'..=b'9' = tri!(self.peek_or_null()) {
             self.eat_char();
-            buf.push(c as char);
+            self.scratch.push(c);
         }
 
         Ok(())

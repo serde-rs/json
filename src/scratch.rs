@@ -22,22 +22,24 @@ use core::sync::atomic::{compiler_fence, Ordering};
 /// - the buffer into which strings containing escape sequences, and all
 ///   strings read through [`IoRead`], are unescaped before being handed to a
 ///   visitor;
-/// - the digits of 128-bit integers and, with the `float_roundtrip` feature,
+/// - the digits of 128-bit integers, of every number under the
+///   `arbitrary_precision` feature, and, with the `float_roundtrip` feature,
 ///   of floats too long for the fast path;
 /// - the nesting stack used to skip ignored values;
 /// - with the `raw_value` feature, the copy of a [`RawValue`] accumulated
 ///   while reading through [`IoRead`].
 ///
-/// Under [`ZeroizingScratch`] these buffers are wiped when they are cleared
-/// between values, when they outgrow an allocation, when parsing fails, and
-/// when the deserializer is dropped, including during unwinding.
+/// Under [`ZeroizingScratch`] these buffers are wiped before the deserializer
+/// reuses them, when they outgrow an allocation, and when the deserializer is
+/// dropped, including during unwinding. A live deserializer retains the most
+/// recent contents, including after an error, until then.
 ///
 /// # Uncovered storage
 ///
 /// - The caller's input and the reader it is read from.
 /// - Values produced by deserialization, including partially built values a
 ///   visitor discards, the `String` or `Box<RawValue>` handed to a visitor,
-///   and `Number` text under `arbitrary_precision`.
+///   and the text of a `Number` returned under `arbitrary_precision`.
 /// - [`Error`] messages, which may quote input text.
 /// - Big-integer arithmetic in the `float_roundtrip` slow path.
 /// - Serialization. The serializer writes directly to the caller's

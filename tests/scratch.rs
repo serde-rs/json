@@ -254,3 +254,35 @@ mod raw_value {
         assert_wiped(invalid_utf8_raw, invalid_utf8_raw);
     }
 }
+
+#[cfg(feature = "arbitrary_precision")]
+mod arbitrary_precision {
+    use super::*;
+
+    fn u64_digits<S: Scratch>(scratch: S) -> serde_json::Value {
+        let input = b"1701411834604692123";
+        let mut de = Deserializer::with_scratch(SliceRead::new(input), scratch);
+        serde_json::Value::deserialize(&mut de).unwrap()
+    }
+
+    fn malformed_number<S: Scratch>(scratch: S) -> serde_json::Result<serde_json::Value> {
+        let input = b"1701411834604692123.e";
+        let mut de = Deserializer::with_scratch(SliceRead::new(input), scratch);
+        let result = serde_json::Value::deserialize(&mut de);
+        assert!(result.is_err());
+        result
+    }
+
+    #[test]
+    fn number_scanned_into_scratch() {
+        let _exclusive = exclusive();
+        assert_wiped(u64_digits, u64_digits);
+        assert_eq!(u64_digits(ZeroizingScratch), 1_701_411_834_604_692_123_u64);
+    }
+
+    #[test]
+    fn malformed_number_text() {
+        let _exclusive = exclusive();
+        assert_wiped(malformed_number, malformed_number);
+    }
+}
