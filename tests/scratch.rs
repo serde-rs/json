@@ -26,8 +26,9 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
-// SAFETY: forwards to `System`. Allocations are zeroed so that every byte of
-// a block is initialized when `dealloc` inspects it; `realloc` keeps the
+// SAFETY: forwards to `System`. Allocations are zeroed and only byte buffers
+// are inspected, so every inspected byte is initialized: a typed write into a
+// wider-aligned block can leave its padding uninitialized. `realloc` keeps the
 // default alloc-copy-dealloc behavior so retired blocks pass through
 // `dealloc`.
 unsafe impl GlobalAlloc for Inspecting {
@@ -36,7 +37,7 @@ unsafe impl GlobalAlloc for Inspecting {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if RECORDING.load(Ordering::SeqCst) {
+        if layout.align() == 1 && RECORDING.load(Ordering::SeqCst) {
             let block = unsafe { std::slice::from_raw_parts(ptr, layout.size()) };
             if contains(block, SECRET) || contains(block, DIGITS) {
                 SECRET_BLOCKS.fetch_add(1, Ordering::SeqCst);
