@@ -5,14 +5,12 @@ use crate::error::{Error, ErrorCode, Result};
 use crate::lexical;
 use crate::number::Number;
 use crate::read::{self, Fused, Reference};
+#[cfg(feature = "arbitrary_precision")]
 use alloc::string::String;
-use alloc::vec::Vec;
-#[cfg(feature = "float_roundtrip")]
-use core::iter;
 use core::iter::FusedIterator;
 use core::marker::PhantomData;
 use core::result;
-use core::str::FromStr;
+use core::str::{self, FromStr};
 use serde::de::{self, Expected, Unexpected};
 use serde::forward_to_deserialize_any;
 
@@ -20,6 +18,8 @@ use serde::forward_to_deserialize_any;
 use crate::number::NumberDeserializer;
 
 pub use crate::read::{Read, SliceRead, StrRead};
+use crate::scratch::ScratchBuf;
+pub use crate::scratch::{DefaultScratch, Scratch, ZeroizingScratch};
 
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
@@ -28,9 +28,12 @@ pub use crate::read::IoRead;
 //////////////////////////////////////////////////////////////////////////////
 
 /// A structure that deserializes JSON into Rust values.
-pub struct Deserializer<R> {
+///
+/// `S` selects the [`Scratch`] policy for the deserializer's internal heap
+/// buffers.
+pub struct Deserializer<R, S: Scratch = DefaultScratch> {
     read: R,
-    scratch: Vec<u8>,
+    scratch: ScratchBuf<S>,
     remaining_depth: u8,
     #[cfg(feature = "float_roundtrip")]
     single_precision: bool,
@@ -57,9 +60,38 @@ where
     ///
     /// [`File`]: std::fs::File
     pub fn new(read: R) -> Self {
+        Deserializer::with_scratch(read, DefaultScratch)
+    }
+}
+
+impl<'de, R, S> Deserializer<R, S>
+where
+    R: read::Read<'de>,
+    S: Scratch,
+{
+    /// Create a JSON deserializer whose internal heap buffers follow the
+    /// [`Scratch`] policy `S`.
+    ///
+    /// ```
+    /// use serde::Deserialize;
+    /// use serde_json::de::{SliceRead, ZeroizingScratch};
+    /// use serde_json::Deserializer;
+    ///
+    /// #[derive(Deserialize)]
+    /// struct Credentials {
+    ///     password: String,
+    /// }
+    ///
+    /// let input = br#"{"password":"hunter2\u0021"}"#;
+    /// let mut de = Deserializer::with_scratch(SliceRead::new(input), ZeroizingScratch);
+    /// let credentials = Credentials::deserialize(&mut de).unwrap();
+    /// de.end().unwrap();
+    /// assert_eq!(credentials.password, "hunter2!");
+    /// ```
+    pub fn with_scratch(read: R, scratch: S) -> Self {
         Deserializer {
             read,
-            scratch: Vec::new(),
+            scratch: ScratchBuf::new(scratch),
             remaining_depth: 128,
             #[cfg(feature = "float_roundtrip")]
             single_precision: false,
@@ -139,7 +171,7 @@ impl ParserNumber {
     }
 }
 
-impl<'de, R: Read<'de>> Deserializer<R> {
+impl<'de, R: Read<'de>, S: Scratch> Deserializer<R, S> {
     /// The `Deserializer::end` method should be called after a value has been fully deserialized.
     /// This allows the `Deserializer` to validate that the input stream is at the end or that it
     /// only has trailing whitespace.
@@ -151,7 +183,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
     }
 
     /// Turn a JSON deserializer into an iterator over values of type T.
-    pub fn into_iter<T>(self) -> StreamDeserializer<'de, R, T>
+    pub fn into_iter<T>(self) -> StreamDeserializer<'de, R, T, S>
     where
         T: de::Deserialize<'de>,
     {
@@ -357,12 +389,12 @@ impl<'de, R: Read<'de>> Deserializer<R> {
     where
         V: de::Visitor<'any>,
     {
-        let mut buf = String::new();
+        self.scratch.clear();
 
         match tri!(self.parse_whitespace()) {
             Some(b'-') => {
                 self.eat_char();
-                buf.push('-');
+                self.scratch.push(b'-');
             }
             Some(_) => {}
             None => {
@@ -370,9 +402,9 @@ impl<'de, R: Read<'de>> Deserializer<R> {
             }
         }
 
-        tri!(self.scan_integer128(&mut buf));
+        tri!(self.scan_integer128());
 
-        let value = match buf.parse() {
+        let value = match self.scanned_number().parse() {
             Ok(int) => visitor.visit_i128(int),
             Err(_) => {
                 return Err(self.error(ErrorCode::NumberOutOfRange));
@@ -399,10 +431,10 @@ impl<'de, R: Read<'de>> Deserializer<R> {
             }
         }
 
-        let mut buf = String::new();
-        tri!(self.scan_integer128(&mut buf));
+        self.scratch.clear();
+        tri!(self.scan_integer128());
 
-        let value = match buf.parse() {
+        let value = match self.scanned_number().parse() {
             Ok(int) => visitor.visit_u128(int),
             Err(_) => {
                 return Err(self.error(ErrorCode::NumberOutOfRange));
@@ -415,10 +447,11 @@ impl<'de, R: Read<'de>> Deserializer<R> {
         }
     }
 
-    fn scan_integer128(&mut self, buf: &mut String) -> Result<()> {
+    /// Appends the digits of an integer to the scratch space.
+    fn scan_integer128(&mut self) -> Result<()> {
         match tri!(self.next_char_or_null()) {
             b'0' => {
-                buf.push('0');
+                self.scratch.push(b'0');
                 // There can be only one leading '0'.
                 match tri!(self.peek_or_null()) {
                     b'0'..=b'9' => Err(self.peek_error(ErrorCode::InvalidNumber)),
@@ -426,15 +459,21 @@ impl<'de, R: Read<'de>> Deserializer<R> {
                 }
             }
             c @ b'1'..=b'9' => {
-                buf.push(c as char);
+                self.scratch.push(c);
                 while let c @ b'0'..=b'9' = tri!(self.peek_or_null()) {
                     self.eat_char();
-                    buf.push(c as char);
+                    self.scratch.push(c);
                 }
                 Ok(())
             }
             _ => Err(self.error(ErrorCode::InvalidNumber)),
         }
+    }
+
+    /// The number text scanned into the scratch space.
+    fn scanned_number(&self) -> &str {
+        // SAFETY: number scanning that returns `Ok` leaves only ASCII.
+        unsafe { str::from_utf8_unchecked(&self.scratch) }
     }
 
     #[cold]
@@ -824,7 +863,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
         let fraction_digits = -exponent as usize;
         self.scratch.clear();
         if let Some(zeros) = fraction_digits.checked_sub(significand.len() + 1) {
-            self.scratch.extend(iter::repeat(b'0').take(zeros + 1));
+            self.scratch.extend_zeros(zeros + 1);
         }
         self.scratch.extend_from_slice(significand.as_bytes());
         let integer_end = self.scratch.len() - fraction_digits;
@@ -936,28 +975,29 @@ impl<'de, R: Read<'de>> Deserializer<R> {
 
     #[cfg(feature = "arbitrary_precision")]
     fn parse_any_number(&mut self, positive: bool) -> Result<ParserNumber> {
-        let mut buf = String::with_capacity(16);
+        self.scratch.clear();
         if !positive {
-            buf.push('-');
+            self.scratch.push(b'-');
         }
-        tri!(self.scan_integer(&mut buf));
+        tri!(self.scan_integer());
+        let number = self.scanned_number();
         if positive {
-            if let Ok(unsigned) = buf.parse() {
+            if let Ok(unsigned) = number.parse() {
                 return Ok(ParserNumber::U64(unsigned));
             }
-        } else if buf != "-0" {
-            if let Ok(signed) = buf.parse() {
+        } else if number != "-0" {
+            if let Ok(signed) = number.parse() {
                 return Ok(ParserNumber::I64(signed));
             }
         }
-        Ok(ParserNumber::String(buf))
+        Ok(ParserNumber::String(String::from(number)))
     }
 
     #[cfg(feature = "arbitrary_precision")]
-    fn scan_or_eof(&mut self, buf: &mut String) -> Result<u8> {
+    fn scan_or_eof(&mut self) -> Result<u8> {
         match tri!(self.next_char()) {
             Some(b) => {
-                buf.push(b as char);
+                self.scratch.push(b);
                 Ok(b)
             }
             None => Err(self.error(ErrorCode::EofWhileParsingValue)),
@@ -965,23 +1005,23 @@ impl<'de, R: Read<'de>> Deserializer<R> {
     }
 
     #[cfg(feature = "arbitrary_precision")]
-    fn scan_integer(&mut self, buf: &mut String) -> Result<()> {
-        match tri!(self.scan_or_eof(buf)) {
+    fn scan_integer(&mut self) -> Result<()> {
+        match tri!(self.scan_or_eof()) {
             b'0' => {
                 // There can be only one leading '0'.
                 match tri!(self.peek_or_null()) {
                     b'0'..=b'9' => Err(self.peek_error(ErrorCode::InvalidNumber)),
-                    _ => self.scan_number(buf),
+                    _ => self.scan_number(),
                 }
             }
             b'1'..=b'9' => loop {
                 match tri!(self.peek_or_null()) {
                     c @ b'0'..=b'9' => {
                         self.eat_char();
-                        buf.push(c as char);
+                        self.scratch.push(c);
                     }
                     _ => {
-                        return self.scan_number(buf);
+                        return self.scan_number();
                     }
                 }
             },
@@ -990,23 +1030,23 @@ impl<'de, R: Read<'de>> Deserializer<R> {
     }
 
     #[cfg(feature = "arbitrary_precision")]
-    fn scan_number(&mut self, buf: &mut String) -> Result<()> {
+    fn scan_number(&mut self) -> Result<()> {
         match tri!(self.peek_or_null()) {
-            b'.' => self.scan_decimal(buf),
-            b'e' | b'E' => self.scan_exponent(buf),
+            b'.' => self.scan_decimal(),
+            b'e' | b'E' => self.scan_exponent(),
             _ => Ok(()),
         }
     }
 
     #[cfg(feature = "arbitrary_precision")]
-    fn scan_decimal(&mut self, buf: &mut String) -> Result<()> {
+    fn scan_decimal(&mut self) -> Result<()> {
         self.eat_char();
-        buf.push('.');
+        self.scratch.push(b'.');
 
         let mut at_least_one_digit = false;
         while let c @ b'0'..=b'9' = tri!(self.peek_or_null()) {
             self.eat_char();
-            buf.push(c as char);
+            self.scratch.push(c);
             at_least_one_digit = true;
         }
 
@@ -1018,32 +1058,32 @@ impl<'de, R: Read<'de>> Deserializer<R> {
         }
 
         match tri!(self.peek_or_null()) {
-            b'e' | b'E' => self.scan_exponent(buf),
+            b'e' | b'E' => self.scan_exponent(),
             _ => Ok(()),
         }
     }
 
     #[cfg(feature = "arbitrary_precision")]
-    fn scan_exponent(&mut self, buf: &mut String) -> Result<()> {
+    fn scan_exponent(&mut self) -> Result<()> {
         self.eat_char();
-        buf.push('e');
+        self.scratch.push(b'e');
 
         match tri!(self.peek_or_null()) {
             b'+' => {
                 self.eat_char();
-                buf.push('+');
+                self.scratch.push(b'+');
             }
             b'-' => {
                 self.eat_char();
-                buf.push('-');
+                self.scratch.push(b'-');
             }
             _ => {
-                buf.push('+');
+                self.scratch.push(b'+');
             }
         }
 
         // Make sure a digit follows the exponent place.
-        match tri!(self.scan_or_eof(buf)) {
+        match tri!(self.scan_or_eof()) {
             b'0'..=b'9' => {}
             _ => {
                 return Err(self.error(ErrorCode::InvalidNumber));
@@ -1052,7 +1092,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
 
         while let c @ b'0'..=b'9' = tri!(self.peek_or_null()) {
             self.eat_char();
-            buf.push(c as char);
+            self.scratch.push(c);
         }
 
         Ok(())
@@ -1142,7 +1182,9 @@ impl<'de, R: Read<'de>> Deserializer<R> {
                     None
                 }
                 frame @ (b'[' | b'{') => {
-                    self.scratch.extend(enclosing.take());
+                    if let Some(enclosing) = enclosing.take() {
+                        self.scratch.push(enclosing);
+                    }
                     self.eat_char();
                     Some(frame)
                 }
@@ -1284,7 +1326,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
         V: de::Visitor<'de>,
     {
         tri!(self.parse_whitespace());
-        self.read.begin_raw_buffering();
+        self.read.begin_raw_buffering(self.scratch.policy());
         tri!(self.ignore_value());
         self.read.end_raw_buffering(visitor)
     }
@@ -1335,7 +1377,9 @@ impl<'de> Deserializer<StrRead<'de>> {
                     None
                 }
                 frame @ (b'[' | b'{') => {
-                    self.scratch.extend(enclosing.take());
+                    if let Some(enclosing) = enclosing.take() {
+                        self.scratch.push(enclosing);
+                    }
                     self.eat_char();
                     Some(frame)
                 }
@@ -1504,7 +1548,7 @@ macro_rules! check_recursion {
     };
 }
 
-impl<'de, R: Read<'de>> de::Deserializer<'de> for &mut Deserializer<R> {
+impl<'de, R: Read<'de>, S: Scratch> de::Deserializer<'de> for &mut Deserializer<R, S> {
     type Error = Error;
 
     #[inline]
@@ -2034,26 +2078,26 @@ impl<'de, R: Read<'de>> de::Deserializer<'de> for &mut Deserializer<R> {
     }
 }
 
-struct SeqAccess<'a, R: 'a> {
-    de: &'a mut Deserializer<R>,
+struct SeqAccess<'a, R: 'a, S: Scratch> {
+    de: &'a mut Deserializer<R, S>,
     first: bool,
 }
 
-impl<'a, R: 'a> SeqAccess<'a, R> {
-    fn new(de: &'a mut Deserializer<R>) -> Self {
+impl<'a, R: 'a, S: Scratch> SeqAccess<'a, R, S> {
+    fn new(de: &'a mut Deserializer<R, S>) -> Self {
         SeqAccess { de, first: true }
     }
 }
 
-impl<'de, 'a, R: Read<'de> + 'a> de::SeqAccess<'de> for SeqAccess<'a, R> {
+impl<'de, 'a, R: Read<'de> + 'a, S: Scratch> de::SeqAccess<'de> for SeqAccess<'a, R, S> {
     type Error = Error;
 
     fn next_element_seed<T>(&mut self, seed: T) -> Result<Option<T::Value>>
     where
         T: de::DeserializeSeed<'de>,
     {
-        fn has_next_element<'de, 'a, R: Read<'de> + 'a>(
-            seq: &mut SeqAccess<'a, R>,
+        fn has_next_element<'de, 'a, R: Read<'de> + 'a, S: Scratch>(
+            seq: &mut SeqAccess<'a, R, S>,
         ) -> Result<bool> {
             let peek = match tri!(seq.de.parse_whitespace()) {
                 Some(b) => b,
@@ -2087,25 +2131,27 @@ impl<'de, 'a, R: Read<'de> + 'a> de::SeqAccess<'de> for SeqAccess<'a, R> {
     }
 }
 
-struct MapAccess<'a, R: 'a> {
-    de: &'a mut Deserializer<R>,
+struct MapAccess<'a, R: 'a, S: Scratch> {
+    de: &'a mut Deserializer<R, S>,
     first: bool,
 }
 
-impl<'a, R: 'a> MapAccess<'a, R> {
-    fn new(de: &'a mut Deserializer<R>) -> Self {
+impl<'a, R: 'a, S: Scratch> MapAccess<'a, R, S> {
+    fn new(de: &'a mut Deserializer<R, S>) -> Self {
         MapAccess { de, first: true }
     }
 }
 
-impl<'de, 'a, R: Read<'de> + 'a> de::MapAccess<'de> for MapAccess<'a, R> {
+impl<'de, 'a, R: Read<'de> + 'a, S: Scratch> de::MapAccess<'de> for MapAccess<'a, R, S> {
     type Error = Error;
 
     fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>>
     where
         K: de::DeserializeSeed<'de>,
     {
-        fn has_next_key<'de, 'a, R: Read<'de> + 'a>(map: &mut MapAccess<'a, R>) -> Result<bool> {
+        fn has_next_key<'de, 'a, R: Read<'de> + 'a, S: Scratch>(
+            map: &mut MapAccess<'a, R, S>,
+        ) -> Result<bool> {
             let peek = match tri!(map.de.parse_whitespace()) {
                 Some(b) => b,
                 None => {
@@ -2152,17 +2198,17 @@ impl<'de, 'a, R: Read<'de> + 'a> de::MapAccess<'de> for MapAccess<'a, R> {
     }
 }
 
-struct VariantAccess<'a, R: 'a> {
-    de: &'a mut Deserializer<R>,
+struct VariantAccess<'a, R: 'a, S: Scratch> {
+    de: &'a mut Deserializer<R, S>,
 }
 
-impl<'a, R: 'a> VariantAccess<'a, R> {
-    fn new(de: &'a mut Deserializer<R>) -> Self {
+impl<'a, R: 'a, S: Scratch> VariantAccess<'a, R, S> {
+    fn new(de: &'a mut Deserializer<R, S>) -> Self {
         VariantAccess { de }
     }
 }
 
-impl<'de, 'a, R: Read<'de> + 'a> de::EnumAccess<'de> for VariantAccess<'a, R> {
+impl<'de, 'a, R: Read<'de> + 'a, S: Scratch> de::EnumAccess<'de> for VariantAccess<'a, R, S> {
     type Error = Error;
     type Variant = Self;
 
@@ -2186,7 +2232,7 @@ impl<'de, 'a, R: Read<'de> + 'a> de::EnumAccess<'de> for VariantAccess<'a, R> {
     }
 }
 
-impl<'de, 'a, R: Read<'de> + 'a> de::VariantAccess<'de> for VariantAccess<'a, R> {
+impl<'de, 'a, R: Read<'de> + 'a, S: Scratch> de::VariantAccess<'de> for VariantAccess<'a, R, S> {
     type Error = Error;
 
     fn unit_variant(self) -> Result<()> {
@@ -2215,17 +2261,17 @@ impl<'de, 'a, R: Read<'de> + 'a> de::VariantAccess<'de> for VariantAccess<'a, R>
     }
 }
 
-struct UnitVariantAccess<'a, R: 'a> {
-    de: &'a mut Deserializer<R>,
+struct UnitVariantAccess<'a, R: 'a, S: Scratch> {
+    de: &'a mut Deserializer<R, S>,
 }
 
-impl<'a, R: 'a> UnitVariantAccess<'a, R> {
-    fn new(de: &'a mut Deserializer<R>) -> Self {
+impl<'a, R: 'a, S: Scratch> UnitVariantAccess<'a, R, S> {
+    fn new(de: &'a mut Deserializer<R, S>) -> Self {
         UnitVariantAccess { de }
     }
 }
 
-impl<'de, 'a, R: Read<'de> + 'a> de::EnumAccess<'de> for UnitVariantAccess<'a, R> {
+impl<'de, 'a, R: Read<'de> + 'a, S: Scratch> de::EnumAccess<'de> for UnitVariantAccess<'a, R, S> {
     type Error = Error;
     type Variant = Self;
 
@@ -2238,7 +2284,9 @@ impl<'de, 'a, R: Read<'de> + 'a> de::EnumAccess<'de> for UnitVariantAccess<'a, R
     }
 }
 
-impl<'de, 'a, R: Read<'de> + 'a> de::VariantAccess<'de> for UnitVariantAccess<'a, R> {
+impl<'de, 'a, R: Read<'de> + 'a, S: Scratch> de::VariantAccess<'de>
+    for UnitVariantAccess<'a, R, S>
+{
     type Error = Error;
 
     fn unit_variant(self) -> Result<()> {
@@ -2278,8 +2326,8 @@ impl<'de, 'a, R: Read<'de> + 'a> de::VariantAccess<'de> for UnitVariantAccess<'a
 
 /// Only deserialize from this after peeking a '"' byte! Otherwise it may
 /// deserialize invalid JSON successfully.
-struct MapKey<'a, R: 'a> {
-    de: &'a mut Deserializer<R>,
+struct MapKey<'a, R: 'a, S: Scratch> {
+    de: &'a mut Deserializer<R, S>,
 }
 
 macro_rules! deserialize_numeric_key {
@@ -2316,16 +2364,18 @@ macro_rules! deserialize_numeric_key {
     };
 }
 
-impl<'de, 'a, R> MapKey<'a, R>
+impl<'de, 'a, R, S> MapKey<'a, R, S>
 where
     R: Read<'de>,
+    S: Scratch,
 {
     deserialize_numeric_key!(deserialize_number, deserialize_number);
 }
 
-impl<'de, 'a, R> de::Deserializer<'de> for MapKey<'a, R>
+impl<'de, 'a, R, S> de::Deserializer<'de> for MapKey<'a, R, S>
 where
     R: Read<'de>,
+    S: Scratch,
 {
     type Error = Error;
 
@@ -2478,8 +2528,8 @@ where
 ///     }
 /// }
 /// ```
-pub struct StreamDeserializer<'de, R, T> {
-    de: Deserializer<R>,
+pub struct StreamDeserializer<'de, R, T, S: Scratch = DefaultScratch> {
+    de: Deserializer<R, S>,
     offset: usize,
     failed: bool,
     output: PhantomData<T>,
@@ -2509,7 +2559,14 @@ where
             lifetime: PhantomData,
         }
     }
+}
 
+impl<'de, R, T, S> StreamDeserializer<'de, R, T, S>
+where
+    R: read::Read<'de>,
+    T: de::Deserialize<'de>,
+    S: Scratch,
+{
     /// Returns the number of bytes so far deserialized into a successful `T`.
     ///
     /// If a stream deserializer returns an EOF error, new data can be joined to
@@ -2561,9 +2618,10 @@ where
     }
 }
 
-impl<'de, R, T> Iterator for StreamDeserializer<'de, R, T>
+impl<'de, R, T, S> Iterator for StreamDeserializer<'de, R, T, S>
 where
     R: Read<'de>,
+    S: Scratch,
     T: de::Deserialize<'de>,
 {
     type Item = Result<T>;
@@ -2615,9 +2673,10 @@ where
     }
 }
 
-impl<'de, R, T> FusedIterator for StreamDeserializer<'de, R, T>
+impl<'de, R, T, S> FusedIterator for StreamDeserializer<'de, R, T, S>
 where
     R: Read<'de> + Fused,
+    S: Scratch,
     T: de::Deserialize<'de>,
 {
 }

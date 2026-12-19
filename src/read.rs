@@ -1,5 +1,5 @@
 use crate::error::{Error, ErrorCode, Result};
-use alloc::vec::Vec;
+use crate::scratch::{ScratchBuf, Wipe};
 use core::cmp;
 use core::mem;
 use core::ops::Deref;
@@ -64,7 +64,10 @@ pub trait Read<'de>: private::Sealed {
     /// string until the next quotation mark using the given scratch space if
     /// necessary. The scratch space is initially empty.
     #[doc(hidden)]
-    fn parse_str<'s>(&'s mut self, scratch: &'s mut Vec<u8>) -> Result<Reference<'de, 's, str>>;
+    fn parse_str<'s, S: Wipe>(
+        &'s mut self,
+        scratch: &'s mut ScratchBuf<S>,
+    ) -> Result<Reference<'de, 's, str>>;
 
     /// Assumes the previous byte was a quotation mark. Parses a JSON-escaped
     /// string until the next quotation mark using the given scratch space if
@@ -73,9 +76,9 @@ pub trait Read<'de>: private::Sealed {
     /// This function returns the raw bytes in the string with escape sequences
     /// expanded but without performing unicode validation.
     #[doc(hidden)]
-    fn parse_str_raw<'s>(
+    fn parse_str_raw<'s, S: Wipe>(
         &'s mut self,
-        scratch: &'s mut Vec<u8>,
+        scratch: &'s mut ScratchBuf<S>,
     ) -> Result<Reference<'de, 's, [u8]>>;
 
     /// Assumes the previous byte was a quotation mark. Parses a JSON-escaped
@@ -88,12 +91,13 @@ pub trait Read<'de>: private::Sealed {
     #[doc(hidden)]
     fn decode_hex_escape(&mut self) -> Result<u16>;
 
-    /// Switch raw buffering mode on.
+    /// Switch raw buffering mode on. A buffer the reader allocates follows
+    /// the scratch policy.
     ///
     /// This is used when deserializing `RawValue`.
     #[cfg(feature = "raw_value")]
     #[doc(hidden)]
-    fn begin_raw_buffering(&mut self);
+    fn begin_raw_buffering<S: Wipe>(&mut self, policy: S);
 
     /// Switch raw buffering mode off and provides the raw buffered data to the
     /// given visitor.
@@ -154,7 +158,7 @@ where
     /// Temporary storage of peeked byte.
     ch: Option<u8>,
     #[cfg(feature = "raw_value")]
-    raw_buffer: Option<Vec<u8>>,
+    raw_buffer: Option<ScratchBuf<bool>>,
     #[cfg(feature = "raw_value")]
     raw_buffering_start_position: Position,
 }
@@ -219,13 +223,14 @@ impl<R> IoRead<R>
 where
     R: io::Read,
 {
-    fn parse_str_bytes<'s, T, F>(
+    fn parse_str_bytes<'s, S, T, F>(
         &'s mut self,
-        scratch: &'s mut Vec<u8>,
+        scratch: &'s mut ScratchBuf<S>,
         validate: bool,
         result: F,
     ) -> Result<T>
     where
+        S: Wipe,
         T: 's,
         F: FnOnce(&'s Self, &'s [u8]) -> Result<T>,
     {
@@ -336,14 +341,17 @@ where
         }
     }
 
-    fn parse_str<'s>(&'s mut self, scratch: &'s mut Vec<u8>) -> Result<Reference<'de, 's, str>> {
+    fn parse_str<'s, S: Wipe>(
+        &'s mut self,
+        scratch: &'s mut ScratchBuf<S>,
+    ) -> Result<Reference<'de, 's, str>> {
         self.parse_str_bytes(scratch, true, as_str)
             .map(Reference::Copied)
     }
 
-    fn parse_str_raw<'s>(
+    fn parse_str_raw<'s, S: Wipe>(
         &'s mut self,
-        scratch: &'s mut Vec<u8>,
+        scratch: &'s mut ScratchBuf<S>,
     ) -> Result<Reference<'de, 's, [u8]>> {
         self.parse_str_bytes(scratch, false, |_, bytes| Ok(bytes))
             .map(Reference::Copied)
@@ -381,13 +389,13 @@ where
     }
 
     #[cfg(feature = "raw_value")]
-    fn begin_raw_buffering(&mut self) {
+    fn begin_raw_buffering<S: Wipe>(&mut self, policy: S) {
         let position = self.position();
         self.raw_buffering_start_position = Position {
             line: position.line,
             column: position.column - usize::from(self.ch.is_some()),
         };
-        self.raw_buffer = Some(Vec::new());
+        self.raw_buffer = Some(ScratchBuf::new(policy.wipes()));
     }
 
     #[cfg(feature = "raw_value")]
@@ -395,11 +403,12 @@ where
     where
         V: Visitor<'de>,
     {
-        let raw = self.raw_buffer.take().unwrap();
-        let raw = match String::from_utf8(raw) {
-            Ok(raw) => raw,
+        let mut raw = self.raw_buffer.take().unwrap();
+        let raw = match str::from_utf8(&raw) {
+            // SAFETY: `from_utf8` accepted these bytes.
+            Ok(_) => unsafe { String::from_utf8_unchecked(raw.take_vec()) },
             Err(err) => {
-                let prefix = &err.as_bytes()[..=err.utf8_error().valid_up_to()];
+                let prefix = &raw[..=err.valid_up_to()];
                 let line;
                 let column;
                 if let Some(last_newline) = memchr::memrchr(b'\n', prefix) {
@@ -518,13 +527,14 @@ impl<'a> SliceRead<'a> {
     /// The big optimization here over IoRead is that if the string contains no
     /// backslash escape sequences, the returned &str is a slice of the raw JSON
     /// data so we avoid copying into the scratch space.
-    fn parse_str_bytes<'s, T, F>(
+    fn parse_str_bytes<'s, S, T, F>(
         &'s mut self,
-        scratch: &'s mut Vec<u8>,
+        scratch: &'s mut ScratchBuf<S>,
         validate: bool,
         result: F,
     ) -> Result<Reference<'a, 's, T>>
     where
+        S: Wipe,
         T: ?Sized + 's,
         F: for<'f> FnOnce(&'s Self, &'f [u8]) -> Result<&'f T>,
     {
@@ -611,13 +621,16 @@ impl<'a> Read<'a> for SliceRead<'a> {
         self.index
     }
 
-    fn parse_str<'s>(&'s mut self, scratch: &'s mut Vec<u8>) -> Result<Reference<'a, 's, str>> {
+    fn parse_str<'s, S: Wipe>(
+        &'s mut self,
+        scratch: &'s mut ScratchBuf<S>,
+    ) -> Result<Reference<'a, 's, str>> {
         self.parse_str_bytes(scratch, true, as_str)
     }
 
-    fn parse_str_raw<'s>(
+    fn parse_str_raw<'s, S: Wipe>(
         &'s mut self,
-        scratch: &'s mut Vec<u8>,
+        scratch: &'s mut ScratchBuf<S>,
     ) -> Result<Reference<'a, 's, [u8]>> {
         self.parse_str_bytes(scratch, false, |_, bytes| Ok(bytes))
     }
@@ -662,7 +675,7 @@ impl<'a> Read<'a> for SliceRead<'a> {
     }
 
     #[cfg(feature = "raw_value")]
-    fn begin_raw_buffering(&mut self) {
+    fn begin_raw_buffering<S: Wipe>(&mut self, _policy: S) {
         self.raw_buffering_start_index = self.index;
     }
 
@@ -771,7 +784,10 @@ impl<'a> Read<'a> for StrRead<'a> {
         self.delegate.byte_offset()
     }
 
-    fn parse_str<'s>(&'s mut self, scratch: &'s mut Vec<u8>) -> Result<Reference<'a, 's, str>> {
+    fn parse_str<'s, S: Wipe>(
+        &'s mut self,
+        scratch: &'s mut ScratchBuf<S>,
+    ) -> Result<Reference<'a, 's, str>> {
         self.delegate.parse_str_bytes(scratch, true, |_, bytes| {
             // The deserialization input came in as &str with a UTF-8 guarantee,
             // and the \u-escapes are checked along the way, so don't need to
@@ -780,9 +796,9 @@ impl<'a> Read<'a> for StrRead<'a> {
         })
     }
 
-    fn parse_str_raw<'s>(
+    fn parse_str_raw<'s, S: Wipe>(
         &'s mut self,
-        scratch: &'s mut Vec<u8>,
+        scratch: &'s mut ScratchBuf<S>,
     ) -> Result<Reference<'a, 's, [u8]>> {
         self.delegate.parse_str_raw(scratch)
     }
@@ -796,8 +812,8 @@ impl<'a> Read<'a> for StrRead<'a> {
     }
 
     #[cfg(feature = "raw_value")]
-    fn begin_raw_buffering(&mut self) {
-        self.delegate.begin_raw_buffering();
+    fn begin_raw_buffering<S: Wipe>(&mut self, policy: S) {
+        self.delegate.begin_raw_buffering(policy);
     }
 
     #[cfg(feature = "raw_value")]
@@ -852,13 +868,16 @@ where
         R::byte_offset(self)
     }
 
-    fn parse_str<'s>(&'s mut self, scratch: &'s mut Vec<u8>) -> Result<Reference<'de, 's, str>> {
+    fn parse_str<'s, S: Wipe>(
+        &'s mut self,
+        scratch: &'s mut ScratchBuf<S>,
+    ) -> Result<Reference<'de, 's, str>> {
         R::parse_str(self, scratch)
     }
 
-    fn parse_str_raw<'s>(
+    fn parse_str_raw<'s, S: Wipe>(
         &'s mut self,
-        scratch: &'s mut Vec<u8>,
+        scratch: &'s mut ScratchBuf<S>,
     ) -> Result<Reference<'de, 's, [u8]>> {
         R::parse_str_raw(self, scratch)
     }
@@ -872,8 +891,8 @@ where
     }
 
     #[cfg(feature = "raw_value")]
-    fn begin_raw_buffering(&mut self) {
-        R::begin_raw_buffering(self);
+    fn begin_raw_buffering<S: Wipe>(&mut self, policy: S) {
+        R::begin_raw_buffering(self, policy);
     }
 
     #[cfg(feature = "raw_value")]
@@ -952,10 +971,10 @@ fn as_str<'de, 's, R: Read<'de>>(read: &R, slice: &'s [u8]) -> Result<&'s str> {
 
 /// Parses a JSON escape sequence and appends it into the scratch space. Assumes
 /// the previous byte read was a backslash.
-fn parse_escape<'de, R: Read<'de>>(
+fn parse_escape<'de, R: Read<'de>, S: Wipe>(
     read: &mut R,
     validate: bool,
-    scratch: &mut Vec<u8>,
+    scratch: &mut ScratchBuf<S>,
 ) -> Result<()> {
     let ch = tri!(next_or_eof(read));
 
@@ -978,10 +997,10 @@ fn parse_escape<'de, R: Read<'de>>(
 /// Parses a JSON \u escape and appends it into the scratch space. Assumes `\u`
 /// has just been read.
 #[cold]
-fn parse_unicode_escape<'de, R: Read<'de>>(
+fn parse_unicode_escape<'de, R: Read<'de>, S: Wipe>(
     read: &mut R,
     validate: bool,
-    scratch: &mut Vec<u8>,
+    scratch: &mut ScratchBuf<S>,
 ) -> Result<()> {
     let mut n = tri!(read.decode_hex_escape());
 
@@ -998,7 +1017,7 @@ fn parse_unicode_escape<'de, R: Read<'de>>(
         if n < 0xD800 || n > 0xDBFF {
             // Every u16 outside of the surrogate ranges is guaranteed to be a
             // legal char.
-            push_wtf8_codepoint(n as u32, scratch);
+            scratch.push_wtf8_codepoint(n as u32);
             return Ok(());
         }
 
@@ -1012,7 +1031,7 @@ fn parse_unicode_escape<'de, R: Read<'de>>(
                 read.discard();
                 error(read, ErrorCode::UnexpectedEndOfHexEscape)
             } else {
-                push_wtf8_codepoint(n1 as u32, scratch);
+                scratch.push_wtf8_codepoint(n1 as u32);
                 Ok(())
             };
         }
@@ -1024,7 +1043,7 @@ fn parse_unicode_escape<'de, R: Read<'de>>(
                 read.discard();
                 error(read, ErrorCode::UnexpectedEndOfHexEscape)
             } else {
-                push_wtf8_codepoint(n1 as u32, scratch);
+                scratch.push_wtf8_codepoint(n1 as u32);
                 // The \ prior to this byte started an escape sequence, so we
                 // need to parse that now. This recursive call does not blow the
                 // stack on malicious input because the escape is not \u, so it
@@ -1039,7 +1058,7 @@ fn parse_unicode_escape<'de, R: Read<'de>>(
             if validate {
                 return error(read, ErrorCode::LoneLeadingSurrogateInHexEscape);
             }
-            push_wtf8_codepoint(n1 as u32, scratch);
+            scratch.push_wtf8_codepoint(n1 as u32);
             // If n2 is a leading surrogate, we need to restart.
             n = n2;
             continue;
@@ -1048,56 +1067,8 @@ fn parse_unicode_escape<'de, R: Read<'de>>(
         // This value is in range U+10000..=U+10FFFF, which is always a valid
         // codepoint.
         let n = ((((n1 - 0xD800) as u32) << 10) | (n2 - 0xDC00) as u32) + 0x1_0000;
-        push_wtf8_codepoint(n, scratch);
+        scratch.push_wtf8_codepoint(n);
         return Ok(());
-    }
-}
-
-/// Adds a WTF-8 codepoint to the end of the buffer. This is a more efficient
-/// implementation of String::push. The codepoint may be a surrogate.
-#[inline]
-fn push_wtf8_codepoint(n: u32, scratch: &mut Vec<u8>) {
-    if n < 0x80 {
-        scratch.push(n as u8);
-        return;
-    }
-
-    scratch.reserve(4);
-
-    // SAFETY: After the `reserve` call, `scratch` has at least 4 bytes of
-    // allocated but uninitialized memory after its last initialized byte, which
-    // is where `ptr` points. All reachable match arms write `encoded_len` bytes
-    // to that region and update the length accordingly, and `encoded_len` is
-    // always <= 4.
-    unsafe {
-        let ptr = scratch.as_mut_ptr().add(scratch.len());
-
-        let encoded_len = match n {
-            0..=0x7F => unreachable!(),
-            0x80..=0x7FF => {
-                ptr.write(((n >> 6) & 0b0001_1111) as u8 | 0b1100_0000);
-                2
-            }
-            0x800..=0xFFFF => {
-                ptr.write(((n >> 12) & 0b0000_1111) as u8 | 0b1110_0000);
-                ptr.add(1)
-                    .write(((n >> 6) & 0b0011_1111) as u8 | 0b1000_0000);
-                3
-            }
-            0x1_0000..=0x10_FFFF => {
-                ptr.write(((n >> 18) & 0b0000_0111) as u8 | 0b1111_0000);
-                ptr.add(1)
-                    .write(((n >> 12) & 0b0011_1111) as u8 | 0b1000_0000);
-                ptr.add(2)
-                    .write(((n >> 6) & 0b0011_1111) as u8 | 0b1000_0000);
-                4
-            }
-            0x11_0000.. => unreachable!(),
-        };
-        ptr.add(encoded_len - 1)
-            .write((n & 0b0011_1111) as u8 | 0b1000_0000);
-
-        scratch.set_len(scratch.len() + encoded_len);
     }
 }
 
