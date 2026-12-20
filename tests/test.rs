@@ -87,12 +87,55 @@ struct Outer {
     inner: Vec<Inner>,
 }
 
+struct ShortWriter {
+    bytes: Vec<u8>,
+    zero_at: Option<usize>,
+}
+
+impl io::Write for ShortWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.zero_at == Some(self.bytes.len()) {
+            // Fail just once so a later write cannot mask an ignored Ok(0).
+            self.zero_at = None;
+            return Ok(0);
+        }
+        self.bytes.push(buf[0]);
+        Ok(1)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn check_short_writes(out: &str, encode: impl Fn(&mut ShortWriter) -> serde_json::Result<()>) {
+    let mut writer = ShortWriter {
+        bytes: Vec::new(),
+        zero_at: None,
+    };
+    encode(&mut writer).unwrap();
+    assert_eq!(writer.bytes, out.as_bytes());
+
+    for i in 0..out.len() {
+        writer.bytes.clear();
+        writer.zero_at = Some(i);
+        let err = encode(&mut writer).unwrap_err();
+        assert_eq!(err.io_error_kind(), Some(io::ErrorKind::WriteZero));
+        assert_eq!(writer.bytes, &out.as_bytes()[..i]);
+    }
+}
+
 fn test_encode_ok<T>(errors: &[(T, &str)])
 where
     T: PartialEq + Debug + ser::Serialize,
 {
     for &(ref value, out) in errors {
         let out = out.to_string();
+
+        check_short_writes(&out, |w| serde_json::to_writer(w, value));
 
         let s = to_string(value).unwrap();
         assert_eq!(s, out);
@@ -109,6 +152,8 @@ where
 {
     for &(ref value, out) in errors {
         let out = out.to_string();
+
+        check_short_writes(&out, |w| serde_json::to_writer_pretty(w, value));
 
         let s = to_string_pretty(value).unwrap();
         assert_eq!(s, out);
