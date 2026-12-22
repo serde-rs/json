@@ -1106,6 +1106,22 @@ fn test_parse_string() {
             "lone leading surrogate in hex escape at line 1 column 13",
         ),
         (
+            "\"\\uDC00\"",
+            "lone trailing surrogate in hex escape at line 1 column 7",
+        ),
+        (
+            "\"\\uD800\"",
+            "lone leading surrogate in hex escape at line 1 column 8",
+        ),
+        (
+            "\"\\uD800A\"",
+            "lone leading surrogate in hex escape at line 1 column 8",
+        ),
+        (
+            "\"\\uD800\\n\"",
+            "lone leading surrogate in hex escape at line 1 column 9",
+        ),
+        (
             "\"\n\"",
             "control character (\\u0000-\\u001F) found while parsing a string at line 2 column 0",
         ),

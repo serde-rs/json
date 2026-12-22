@@ -990,8 +990,7 @@ fn parse_unicode_escape<'de, R: Read<'de>>(
     // surrogates are required to be paired, whereas deserializing a byte string
     // accepts lone surrogates.
     if validate && n >= 0xDC00 && n <= 0xDFFF {
-        // XXX: This is actually a trailing surrogate.
-        return error(read, ErrorCode::LoneLeadingSurrogateInHexEscape);
+        return error(read, ErrorCode::LoneTrailingSurrogateInHexEscape);
     }
 
     loop {
@@ -1010,7 +1009,7 @@ fn parse_unicode_escape<'de, R: Read<'de>>(
         } else {
             return if validate {
                 read.discard();
-                error(read, ErrorCode::UnexpectedEndOfHexEscape)
+                error(read, ErrorCode::LoneLeadingSurrogateInHexEscape)
             } else {
                 push_wtf8_codepoint(n1 as u32, scratch);
                 Ok(())
@@ -1022,7 +1021,7 @@ fn parse_unicode_escape<'de, R: Read<'de>>(
         } else {
             return if validate {
                 read.discard();
-                error(read, ErrorCode::UnexpectedEndOfHexEscape)
+                error(read, ErrorCode::LoneLeadingSurrogateInHexEscape)
             } else {
                 push_wtf8_codepoint(n1 as u32, scratch);
                 // The \ prior to this byte started an escape sequence, so we

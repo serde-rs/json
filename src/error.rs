@@ -76,9 +76,9 @@ impl Error {
             | ErrorCode::ExpectedNumericKey
             | ErrorCode::FloatKeyMustBeFinite
             | ErrorCode::LoneLeadingSurrogateInHexEscape
+            | ErrorCode::LoneTrailingSurrogateInHexEscape
             | ErrorCode::TrailingComma
             | ErrorCode::TrailingCharacters
-            | ErrorCode::UnexpectedEndOfHexEscape
             | ErrorCode::RecursionLimitExceeded => Category::Syntax,
         }
     }
@@ -299,14 +299,14 @@ pub(crate) enum ErrorCode {
     /// Lone leading surrogate in hex escape.
     LoneLeadingSurrogateInHexEscape,
 
+    /// Lone trailing surrogate in hex escape.
+    LoneTrailingSurrogateInHexEscape,
+
     /// JSON has a comma after the last value in an array or map.
     TrailingComma,
 
     /// JSON has non-whitespace trailing characters after the value.
     TrailingCharacters,
-
-    /// Unexpected end of hex escape.
-    UnexpectedEndOfHexEscape,
 
     /// Encountered nesting of JSON maps and arrays more than 128 layers deep.
     RecursionLimitExceeded,
@@ -388,9 +388,11 @@ impl Display for ErrorCode {
             ErrorCode::LoneLeadingSurrogateInHexEscape => {
                 f.write_str("lone leading surrogate in hex escape")
             }
+            ErrorCode::LoneTrailingSurrogateInHexEscape => {
+                f.write_str("lone trailing surrogate in hex escape")
+            }
             ErrorCode::TrailingComma => f.write_str("trailing comma"),
             ErrorCode::TrailingCharacters => f.write_str("trailing characters"),
-            ErrorCode::UnexpectedEndOfHexEscape => f.write_str("unexpected end of hex escape"),
             ErrorCode::RecursionLimitExceeded => f.write_str("recursion limit exceeded"),
             #[cfg(feature = "raw_value")]
             ErrorCode::NestedRawValue => f.write_str("unsupported nesting of RawValue"),
