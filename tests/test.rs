@@ -1371,6 +1371,20 @@ fn test_parse_enum_errors() {
 }
 
 #[test]
+fn test_struct_variant_from_sequence() {
+    let input = r#"{"Cat":[5,"Kate"]}"#;
+    let expected: Animal = from_str(input).unwrap();
+    let value: Value = from_str(input).unwrap();
+    assert_eq!(Animal::deserialize(&value).unwrap(), expected);
+    assert_eq!(from_value::<Animal>(value).unwrap(), expected);
+
+    for value in [json!({"Cat": [5]}), json!({"Cat": [5, "Kate", 0]})] {
+        assert!(Animal::deserialize(&value).is_err());
+        assert!(from_value::<Animal>(value).is_err());
+    }
+}
+
+#[test]
 fn test_parse_enum() {
     test_parse_ok(vec![
         ("\"Dog\"", Animal::Dog),
