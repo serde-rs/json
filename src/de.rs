@@ -32,10 +32,36 @@ pub struct Deserializer<R> {
     read: R,
     scratch: Vec<u8>,
     remaining_depth: u8,
+    zeroize_scratch: bool,
     #[cfg(feature = "float_roundtrip")]
     single_precision: bool,
     #[cfg(feature = "unbounded_depth")]
     disable_recursion_limit: bool,
+}
+
+fn zeroize_vec_initialized(buf: &mut Vec<u8>) {
+    for slot in buf.iter_mut() {
+        // SAFETY: `slot` is a valid mutable reference to an initialized `u8`.
+        unsafe {
+            core::ptr::write_volatile(slot, 0);
+        }
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+impl<R> Drop for Deserializer<R> {
+    fn drop(&mut self) {
+        if self.zeroize_scratch {
+            zeroize_vec_initialized(&mut self.scratch);
+            for slot in self.scratch.spare_capacity_mut() {
+                // SAFETY: `slot` is a valid mutable reference to `MaybeUninit<u8>`.
+                unsafe {
+                    core::ptr::write_volatile(slot.as_mut_ptr(), 0);
+                }
+            }
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        }
+    }
 }
 
 impl<'de, R> Deserializer<R>
@@ -61,6 +87,7 @@ where
             read,
             scratch: Vec::new(),
             remaining_depth: 128,
+            zeroize_scratch: false,
             #[cfg(feature = "float_roundtrip")]
             single_precision: false,
             #[cfg(feature = "unbounded_depth")]
@@ -148,6 +175,30 @@ impl<'de, R: Read<'de>> Deserializer<R> {
             Some(_) => Err(self.peek_error(ErrorCode::TrailingCharacters)),
             None => Ok(()),
         }
+    }
+
+    /// Opt in to wiping the internal scratch buffer with zeroes after each
+    /// string or byte sequence is deserialized and when the `Deserializer` is
+    /// dropped.
+    ///
+    /// By default, `Deserializer` reuses its scratch buffer without zeroing
+    /// freed bytes. Enable this when deserializing secret-bearing JSON strings
+    /// containing escape sequences so decoded bytes do not linger in the
+    /// scratch buffer after use.
+    ///
+    /// Note that if a single escaped string causes the internal `Vec` to
+    /// reallocate while growing, bytes in the previous allocation are not
+    /// wiped by the allocator.
+    pub fn zeroize_scratch(&mut self) {
+        self.zeroize_scratch = true;
+    }
+
+    #[inline]
+    fn clear_scratch(&mut self) {
+        if self.zeroize_scratch {
+            zeroize_vec_initialized(&mut self.scratch);
+        }
+        self.scratch.clear();
     }
 
     /// Turn a JSON deserializer into an iterator over values of type T.
@@ -302,11 +353,20 @@ impl<'de, R: Read<'de>> Deserializer<R> {
             },
             b'"' => {
                 self.eat_char();
-                self.scratch.clear();
-                match self.read.parse_str(&mut self.scratch) {
+                self.clear_scratch();
+                let res = match self.read.parse_str(&mut self.scratch) {
                     Ok(s) => de::Error::invalid_type(Unexpected::Str(&s), exp),
-                    Err(err) => return err,
+                    Err(err) => {
+                        if self.zeroize_scratch {
+                            self.clear_scratch();
+                        }
+                        return err;
+                    }
+                };
+                if self.zeroize_scratch {
+                    self.clear_scratch();
                 }
+                res
             }
             b'[' => de::Error::invalid_type(Unexpected::Seq, exp),
             b'{' => de::Error::invalid_type(Unexpected::Map, exp),
@@ -1542,11 +1602,16 @@ impl<'de, R: Read<'de>> de::Deserializer<'de> for &mut Deserializer<R> {
             b'0'..=b'9' => tri!(self.parse_any_number(true)).visit(visitor),
             b'"' => {
                 self.eat_char();
-                self.scratch.clear();
-                match tri!(self.read.parse_str(&mut self.scratch)) {
-                    Reference::Borrowed(s) => visitor.visit_borrowed_str(s),
-                    Reference::Copied(s) => visitor.visit_str(s),
+                self.clear_scratch();
+                let res = match self.read.parse_str(&mut self.scratch) {
+                    Ok(Reference::Borrowed(s)) => visitor.visit_borrowed_str(s),
+                    Ok(Reference::Copied(s)) => visitor.visit_str(s),
+                    Err(err) => Err(err),
+                };
+                if self.zeroize_scratch {
+                    self.clear_scratch();
                 }
+                res
             }
             b'[' => {
                 check_recursion! {
@@ -1653,11 +1718,16 @@ impl<'de, R: Read<'de>> de::Deserializer<'de> for &mut Deserializer<R> {
         let value = match peek {
             b'"' => {
                 self.eat_char();
-                self.scratch.clear();
-                match tri!(self.read.parse_str(&mut self.scratch)) {
-                    Reference::Borrowed(s) => visitor.visit_borrowed_str(s),
-                    Reference::Copied(s) => visitor.visit_str(s),
+                self.clear_scratch();
+                let res = match self.read.parse_str(&mut self.scratch) {
+                    Ok(Reference::Borrowed(s)) => visitor.visit_borrowed_str(s),
+                    Ok(Reference::Copied(s)) => visitor.visit_str(s),
+                    Err(err) => Err(err),
+                };
+                if self.zeroize_scratch {
+                    self.clear_scratch();
                 }
+                res
             }
             _ => Err(self.peek_invalid_type(&visitor)),
         };
@@ -1762,11 +1832,16 @@ impl<'de, R: Read<'de>> de::Deserializer<'de> for &mut Deserializer<R> {
         let value = match peek {
             b'"' => {
                 self.eat_char();
-                self.scratch.clear();
-                match tri!(self.read.parse_str_raw(&mut self.scratch)) {
-                    Reference::Borrowed(b) => visitor.visit_borrowed_bytes(b),
-                    Reference::Copied(b) => visitor.visit_bytes(b),
+                self.clear_scratch();
+                let res = match self.read.parse_str_raw(&mut self.scratch) {
+                    Ok(Reference::Borrowed(b)) => visitor.visit_borrowed_bytes(b),
+                    Ok(Reference::Copied(b)) => visitor.visit_bytes(b),
+                    Err(err) => Err(err),
+                };
+                if self.zeroize_scratch {
+                    self.clear_scratch();
                 }
+                res
             }
             b'[' => self.deserialize_seq(visitor),
             _ => Err(self.peek_invalid_type(&visitor)),
@@ -2335,11 +2410,16 @@ where
         V: de::Visitor<'de>,
     {
         self.de.eat_char();
-        self.de.scratch.clear();
-        match tri!(self.de.read.parse_str(&mut self.de.scratch)) {
-            Reference::Borrowed(s) => visitor.visit_borrowed_str(s),
-            Reference::Copied(s) => visitor.visit_str(s),
+        self.de.clear_scratch();
+        let res = match self.de.read.parse_str(&mut self.de.scratch) {
+            Ok(Reference::Borrowed(s)) => visitor.visit_borrowed_str(s),
+            Ok(Reference::Copied(s)) => visitor.visit_str(s),
+            Err(err) => Err(err),
+        };
+        if self.de.zeroize_scratch {
+            self.de.clear_scratch();
         }
+        res
     }
 
     deserialize_numeric_key!(deserialize_i8);
@@ -2383,9 +2463,15 @@ where
                 visitor.visit_bool(false)
             }
             _ => {
-                self.de.scratch.clear();
-                let s = tri!(self.de.read.parse_str(&mut self.de.scratch));
-                Err(de::Error::invalid_type(Unexpected::Str(&s), &visitor))
+                self.de.clear_scratch();
+                let res = match self.de.read.parse_str(&mut self.de.scratch) {
+                    Ok(s) => Err(de::Error::invalid_type(Unexpected::Str(&s), &visitor)),
+                    Err(err) => Err(err),
+                };
+                if self.de.zeroize_scratch {
+                    self.de.clear_scratch();
+                }
+                res
             }
         };
 
@@ -2831,4 +2917,78 @@ where
     T: de::Deserialize<'a>,
 {
     from_trait(read::StrRead::new(s))
+}
+
+#[cfg(test)]
+mod scratch_zeroize_tests {
+    use super::Deserializer;
+    use alloc::collections::BTreeMap;
+    use alloc::string::String;
+    use serde::Deserialize;
+
+    fn assert_scratch_wiped(scratch: &alloc::vec::Vec<u8>, min_checked_bytes: usize) {
+        assert!(scratch.is_empty());
+        assert!(scratch.capacity() >= min_checked_bytes);
+        // SAFETY: We only inspect bytes that were previously initialized and
+        // explicitly zeroed with `write_volatile` before `Vec::clear()`.
+        for i in 0..min_checked_bytes {
+            let b = unsafe { core::ptr::read_volatile(scratch.as_ptr().add(i)) };
+            assert_eq!(b, 0, "non-zero byte {b:#x} left at scratch offset {i}");
+        }
+    }
+
+    #[test]
+    fn opt_in_zeroize_scratch_wipes_after_escaped_string() {
+        let mut de = Deserializer::from_str(r#""secret\ntoken""#);
+        de.zeroize_scratch();
+        let value = String::deserialize(&mut de).unwrap();
+        assert_eq!(value, "secret\ntoken");
+        assert_scratch_wiped(&de.scratch, "secret\ntoken".len());
+    }
+
+    #[test]
+    fn opt_in_zeroize_scratch_wipes_in_map_keys_and_values() {
+        let json = r#"{"api\nkey": "super\"secret\u0021"}"#;
+        let mut de = Deserializer::from_str(json);
+        de.zeroize_scratch();
+        let map = BTreeMap::<String, String>::deserialize(&mut de).unwrap();
+        assert_eq!(map.get("api\nkey").map(String::as_str), Some("super\"secret!"));
+        assert_scratch_wiped(&de.scratch, "super\"secret!".len());
+    }
+
+    #[test]
+    fn opt_in_zeroize_scratch_wipes_on_deserialize_any_and_invalid_type() {
+        let mut de = Deserializer::from_str(r#""hidden\tvalue""#);
+        de.zeroize_scratch();
+        let val = crate::Value::deserialize(&mut de).unwrap();
+        assert_eq!(val.as_str(), Some("hidden\tvalue"));
+        assert_scratch_wiped(&de.scratch, "hidden\tvalue".len());
+
+        let mut de_err = Deserializer::from_str(r#""secret\nnot_a_number""#);
+        de_err.zeroize_scratch();
+        let err = u64::deserialize(&mut de_err);
+        assert!(err.is_err());
+        assert_scratch_wiped(&de_err.scratch, "secret\nnot_a_number".len());
+    }
+
+    #[test]
+    fn opt_in_zeroize_scratch_wipes_on_parse_error() {
+        let mut de_escape = Deserializer::from_str(r#""secret\ntoken\x""#);
+        de_escape.zeroize_scratch();
+        assert!(String::deserialize(&mut de_escape).is_err());
+        assert_scratch_wiped(&de_escape.scratch, "secret\ntoken".len());
+
+        let mut de_eof = Deserializer::from_str(r#""hidden\tsecret"#);
+        de_eof.zeroize_scratch();
+        assert!(crate::Value::deserialize(&mut de_eof).is_err());
+        assert_scratch_wiped(&de_eof.scratch, "hidden\t".len());
+    }
+
+    #[test]
+    fn default_deserializer_behavior_unchanged() {
+        let mut de = Deserializer::from_str(r#""plain\ntext""#);
+        let value = String::deserialize(&mut de).unwrap();
+        assert_eq!(value, "plain\ntext");
+        assert_eq!(de.scratch.as_slice(), b"plain\ntext");
+    }
 }
