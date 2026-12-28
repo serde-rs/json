@@ -7,7 +7,6 @@ use alloc::borrow::ToOwned;
 #[cfg(feature = "arbitrary_precision")]
 use alloc::string::{String, ToString};
 use core::fmt::{self, Debug, Display};
-#[cfg(not(feature = "arbitrary_precision"))]
 use core::hash::{Hash, Hasher};
 use serde::de::{self, Unexpected, Visitor};
 #[cfg(feature = "arbitrary_precision")]
@@ -18,9 +17,268 @@ use serde::{forward_to_deserialize_any, Deserialize, Deserializer, Serialize, Se
 pub(crate) const TOKEN: &str = "$serde_json::private::Number";
 
 /// Represents a JSON number, whether integer or floating point.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone)]
 pub struct Number {
     n: N,
+}
+
+#[cfg(not(feature = "arbitrary_precision"))]
+impl PartialEq for Number {
+    fn eq(&self, other: &Self) -> bool {
+        self.n == other.n
+    }
+}
+
+#[cfg(not(feature = "arbitrary_precision"))]
+impl Hash for Number {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.n.hash(h);
+    }
+}
+
+#[cfg(feature = "arbitrary_precision")]
+impl PartialEq for Number {
+    fn eq(&self, other: &Self) -> bool {
+        match (
+            CanonicalNumber::parse(&self.n),
+            CanonicalNumber::parse(&other.n),
+        ) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => self.n == other.n,
+            _ => false,
+        }
+    }
+}
+
+#[cfg(feature = "arbitrary_precision")]
+impl Hash for Number {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        match CanonicalNumber::parse(&self.n) {
+            Some(c) => {
+                0u8.hash(h);
+                c.hash(h);
+            }
+            None => {
+                1u8.hash(h);
+                self.n.hash(h);
+            }
+        }
+    }
+}
+
+impl Eq for Number {}
+
+#[cfg(feature = "arbitrary_precision")]
+enum CanonicalNumber<'a> {
+    Zero {
+        negative: bool,
+    },
+    NonZero {
+        negative: bool,
+        hi: &'a [u8],
+        lo: &'a [u8],
+        scale: i128,
+    },
+}
+
+#[cfg(feature = "arbitrary_precision")]
+impl<'a> CanonicalNumber<'a> {
+    fn parse(s: &'a str) -> Option<Self> {
+        let bytes = s.as_bytes();
+        let (negative, rest) = match bytes.first() {
+            Some(b'-') => (true, &bytes[1..]),
+            _ => (false, bytes),
+        };
+
+        let (mantissa, exp_part) = match rest.iter().position(|&b| b == b'e' || b == b'E') {
+            Some(i) => (&rest[..i], Some(&rest[i + 1..])),
+            None => (rest, None),
+        };
+
+        let (int_part, frac_part) = match mantissa.iter().position(|&b| b == b'.') {
+            Some(i) => {
+                let frac = &mantissa[i + 1..];
+                if frac.is_empty() {
+                    return None;
+                }
+                (&mantissa[..i], frac)
+            }
+            None => (mantissa, &[][..]),
+        };
+
+        if int_part.is_empty()
+            || !int_part.iter().all(u8::is_ascii_digit)
+            || !frac_part.iter().all(u8::is_ascii_digit)
+        {
+            return None;
+        }
+
+        let exp_signed = match exp_part {
+            Some(e) => {
+                let (exp_neg, exp_digits) = match e.first() {
+                    Some(b'-') => (true, &e[1..]),
+                    Some(b'+') => (false, &e[1..]),
+                    _ => (false, e),
+                };
+                if exp_digits.is_empty() || !exp_digits.iter().all(u8::is_ascii_digit) {
+                    return None;
+                }
+                Some((exp_neg, exp_digits))
+            }
+            None => None,
+        };
+
+        let int_trim = trim_leading_zeros(int_part);
+        let (hi, lo, point): (&[u8], &[u8], i128) = if int_trim.is_empty() {
+            let frac_lead = trim_leading_zeros(frac_part);
+            if frac_lead.is_empty() {
+                return Some(CanonicalNumber::Zero { negative });
+            }
+            let lead_zeros = frac_part.len() - frac_lead.len();
+            let frac_sig = trim_trailing_zeros(frac_lead);
+            (&[], frac_sig, -(lead_zeros as i128))
+        } else {
+            let frac_sig = trim_trailing_zeros(frac_part);
+            if frac_sig.is_empty() {
+                (trim_trailing_zeros(int_trim), &[], int_trim.len() as i128)
+            } else {
+                (int_trim, frac_sig, int_trim.len() as i128)
+            }
+        };
+
+        let scale = match exp_signed {
+            Some((exp_neg, exp_digits)) => {
+                let mut exp_mag: u128 = 0;
+                for &b in trim_leading_zeros(exp_digits) {
+                    exp_mag = exp_mag.checked_mul(10)?.checked_add(u128::from(b - b'0'))?;
+                }
+                combine_scale(exp_neg, exp_mag, point)?
+            }
+            None => point,
+        };
+
+        Some(CanonicalNumber::NonZero {
+            negative,
+            hi,
+            lo,
+            scale,
+        })
+    }
+}
+
+#[cfg(feature = "arbitrary_precision")]
+impl PartialEq for CanonicalNumber<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                CanonicalNumber::Zero { negative: a },
+                CanonicalNumber::Zero { negative: b },
+            ) => a == b,
+            (
+                CanonicalNumber::NonZero {
+                    negative: neg_a,
+                    hi: hi_a,
+                    lo: lo_a,
+                    scale: scale_a,
+                },
+                CanonicalNumber::NonZero {
+                    negative: neg_b,
+                    hi: hi_b,
+                    lo: lo_b,
+                    scale: scale_b,
+                },
+            ) => {
+                neg_a == neg_b
+                    && scale_a == scale_b
+                    && hi_a.len() + lo_a.len() == hi_b.len() + lo_b.len()
+                    && hi_a
+                        .iter()
+                        .chain(lo_a.iter())
+                        .eq(hi_b.iter().chain(lo_b.iter()))
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(feature = "arbitrary_precision")]
+impl Hash for CanonicalNumber<'_> {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        match *self {
+            CanonicalNumber::Zero { negative } => {
+                0u8.hash(h);
+                negative.hash(h);
+            }
+            CanonicalNumber::NonZero {
+                negative,
+                hi,
+                lo,
+                scale,
+            } => {
+                1u8.hash(h);
+                negative.hash(h);
+                scale.hash(h);
+                (hi.len() + lo.len()).hash(h);
+                for &b in hi.iter().chain(lo.iter()) {
+                    h.write_u8(b);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "arbitrary_precision")]
+fn trim_leading_zeros(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&b'0', rest)) = bytes.split_first() {
+        bytes = rest;
+    }
+    bytes
+}
+
+#[cfg(feature = "arbitrary_precision")]
+fn trim_trailing_zeros(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&b'0', rest)) = bytes.split_last() {
+        bytes = rest;
+    }
+    bytes
+}
+
+#[cfg(feature = "arbitrary_precision")]
+fn neg_u128_to_i128(mag: u128) -> Option<i128> {
+    if mag == (i128::MAX as u128) + 1 {
+        Some(i128::MIN)
+    } else {
+        i128::try_from(mag).ok().map(|v| -v)
+    }
+}
+
+#[cfg(feature = "arbitrary_precision")]
+fn combine_scale(exp_neg: bool, exp_mag: u128, point: i128) -> Option<i128> {
+    if !exp_neg {
+        if point >= 0 {
+            exp_mag
+                .checked_add(point as u128)
+                .and_then(|s| i128::try_from(s).ok())
+        } else {
+            let p = (-point) as u128;
+            if exp_mag >= p {
+                i128::try_from(exp_mag - p).ok()
+            } else {
+                neg_u128_to_i128(p - exp_mag)
+            }
+        }
+    } else if point <= 0 {
+        exp_mag
+            .checked_add((-point) as u128)
+            .and_then(neg_u128_to_i128)
+    } else {
+        let p = point as u128;
+        if p >= exp_mag {
+            i128::try_from(p - exp_mag).ok()
+        } else {
+            neg_u128_to_i128(exp_mag - p)
+        }
+    }
 }
 
 #[cfg(not(feature = "arbitrary_precision"))]
