@@ -936,11 +936,18 @@ impl<'de, R: Read<'de>> Deserializer<R> {
 
     #[cfg(feature = "arbitrary_precision")]
     fn parse_any_number(&mut self, positive: bool) -> Result<ParserNumber> {
-        let mut buf = String::with_capacity(16);
-        if !positive {
-            buf.push('-');
-        }
-        tri!(self.scan_integer(&mut buf));
+        use alloc::borrow::Cow;
+
+        let buf = if let Some(integer) = self.read.borrow_integer(positive) {
+            Cow::Borrowed(integer)
+        } else {
+            let mut buf = String::with_capacity(16);
+            if !positive {
+                buf.push('-');
+            }
+            tri!(self.scan_integer(&mut buf));
+            Cow::Owned(buf)
+        };
         if positive {
             if let Ok(unsigned) = buf.parse() {
                 return Ok(ParserNumber::U64(unsigned));
@@ -950,7 +957,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
                 return Ok(ParserNumber::I64(signed));
             }
         }
-        Ok(ParserNumber::String(buf))
+        Ok(ParserNumber::String(buf.into_owned()))
     }
 
     #[cfg(feature = "arbitrary_precision")]

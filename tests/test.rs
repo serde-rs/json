@@ -755,6 +755,25 @@ fn test_parse_char() {
     ]);
 }
 
+#[cfg(feature = "arbitrary_precision")]
+#[test]
+fn test_borrow_integer() {
+    let input = "[0,-0,42,-42,18446744073709551615,18446744073709551616,\
+                 -9223372036854775808,-9223372036854775809,1.25,-12E3,0e-1]";
+    let buffered: Value = from_reader(input.as_bytes()).unwrap();
+    let expected = to_string(&buffered).unwrap();
+    let slice: Value = from_slice(input.as_bytes()).unwrap();
+    let string: Value = from_str(input).unwrap();
+    assert_eq!(to_string(&slice).unwrap(), expected);
+    assert_eq!(to_string(&string).unwrap(), expected);
+
+    for input in ["01", "-00", "-", "1.", "2E+", "42x"] {
+        let buffered = from_reader::<_, Value>(input.as_bytes()).unwrap_err();
+        let error = from_str::<Value>(input).unwrap_err();
+        assert_eq!(error.to_string(), buffered.to_string());
+    }
+}
+
 #[test]
 fn test_parse_number_errors() {
     test_parse_err::<f64>(&[

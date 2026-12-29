@@ -60,6 +60,13 @@ pub trait Read<'de>: private::Sealed {
     #[doc(hidden)]
     fn byte_offset(&self) -> usize;
 
+    /// Borrow a complete integer, or leave the input untouched for the buffered scanner.
+    #[doc(hidden)]
+    #[cfg(feature = "arbitrary_precision")]
+    fn borrow_integer(&mut self, _positive: bool) -> Option<&'de str> {
+        None
+    }
+
     /// Assumes the previous byte was a quotation mark. Parses a JSON-escaped
     /// string until the next quotation mark using the given scratch space if
     /// necessary. The scratch space is initially empty.
@@ -611,6 +618,35 @@ impl<'a> Read<'a> for SliceRead<'a> {
         self.index
     }
 
+    #[cfg(feature = "arbitrary_precision")]
+    fn borrow_integer(&mut self, positive: bool) -> Option<&'a str> {
+        let start = self.index;
+        let mut end = start + 1;
+        match self.slice.get(start) {
+            Some(b'0') if matches!(self.slice.get(end), Some(b'0'..=b'9')) => return None,
+            Some(b'0'..=b'9') => {
+                while let Some(b'0'..=b'9') = self.slice.get(end) {
+                    end += 1;
+                }
+            }
+            _ => return None,
+        }
+        // Leave fractions and exponent normalization to the buffered scanner.
+        if let Some(b'.' | b'e' | b'E') = self.slice.get(end) {
+            return None;
+        }
+        // Include the minus sign already consumed by the deserializer.
+        let begin = if positive {
+            start
+        } else if start > 0 && self.slice[start - 1] == b'-' {
+            start - 1
+        } else {
+            return None;
+        };
+        self.index = end;
+        Some(str::from_utf8(&self.slice[begin..end]).unwrap())
+    }
+
     fn parse_str<'s>(&'s mut self, scratch: &'s mut Vec<u8>) -> Result<Reference<'a, 's, str>> {
         self.parse_str_bytes(scratch, true, as_str)
     }
@@ -771,6 +807,11 @@ impl<'a> Read<'a> for StrRead<'a> {
         self.delegate.byte_offset()
     }
 
+    #[cfg(feature = "arbitrary_precision")]
+    fn borrow_integer(&mut self, positive: bool) -> Option<&'a str> {
+        self.delegate.borrow_integer(positive)
+    }
+
     fn parse_str<'s>(&'s mut self, scratch: &'s mut Vec<u8>) -> Result<Reference<'a, 's, str>> {
         self.delegate.parse_str_bytes(scratch, true, |_, bytes| {
             // The deserialization input came in as &str with a UTF-8 guarantee,
@@ -850,6 +891,11 @@ where
 
     fn byte_offset(&self) -> usize {
         R::byte_offset(self)
+    }
+
+    #[cfg(feature = "arbitrary_precision")]
+    fn borrow_integer(&mut self, positive: bool) -> Option<&'de str> {
+        R::borrow_integer(self, positive)
     }
 
     fn parse_str<'s>(&'s mut self, scratch: &'s mut Vec<u8>) -> Result<Reference<'de, 's, str>> {
