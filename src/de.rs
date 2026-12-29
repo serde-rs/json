@@ -252,17 +252,10 @@ impl<'de, R: Read<'de>> Deserializer<R> {
 
     /// Returns the first non-whitespace byte without consuming it, or `None` if
     /// EOF is encountered.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(crate) fn parse_whitespace(&mut self) -> Result<Option<u8>> {
-        loop {
-            match tri!(self.peek()) {
-                Some(b' ' | b'\n' | b'\t' | b'\r') => {
-                    self.eat_char();
-                }
-                other => {
-                    return Ok(other);
-                }
-            }
-        }
+        self.read.parse_whitespace()
     }
 
     #[cold]

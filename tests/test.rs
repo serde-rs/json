@@ -2734,3 +2734,95 @@ fn test_control_character_search() {
         "control character (\\u0000-\\u001F) found while parsing a string at line 1 column 2",
     )]);
 }
+
+#[test]
+fn test_parse_whitespace_runs() {
+    let patterns: &[&[u8]] = &[b" ", b"\t", b"\n", b"\r", b"\r\n    ", b" \t\n\r"];
+
+    // Valid values and EOF across chunk-size boundaries (4, 8, 16, 32 bytes).
+    for pat in patterns {
+        for len in 0..=40 {
+            let mut prefix = Vec::with_capacity(len);
+            while prefix.len() < len {
+                prefix.extend_from_slice(pat);
+            }
+            prefix.truncate(len);
+
+            // EOF after whitespace only: SliceRead, StrRead, and IoRead must agree.
+            let e_slice = serde_json::from_slice::<Value>(&prefix).unwrap_err();
+            let prefix_str = std::str::from_utf8(&prefix).unwrap();
+            let e_str = serde_json::from_str::<Value>(prefix_str).unwrap_err();
+            let e_reader = serde_json::from_reader::<_, Value>(&prefix[..]).unwrap_err();
+            assert_eq!(e_slice.line(), e_reader.line());
+            assert_eq!(e_slice.column(), e_reader.column());
+            assert_eq!(e_slice.to_string(), e_reader.to_string());
+            assert_eq!(e_str.to_string(), e_reader.to_string());
+
+            // Valid array surrounded by whitespace runs.
+            let mut valid = prefix.clone();
+            valid.extend_from_slice(b"[1,");
+            valid.extend_from_slice(&prefix);
+            valid.extend_from_slice(b"2]");
+            valid.extend_from_slice(&prefix);
+            let expected = json!([1, 2]);
+            assert_eq!(serde_json::from_slice::<Value>(&valid).unwrap(), expected);
+            assert_eq!(
+                serde_json::from_str::<Value>(std::str::from_utf8(&valid).unwrap()).unwrap(),
+                expected
+            );
+            assert_eq!(
+                serde_json::from_reader::<_, Value>(&valid[..]).unwrap(),
+                expected
+            );
+
+            // Exact rejection of every non-whitespace byte (0x00..=0xFF, including
+            // \x0B vertical tab, \x0C form feed, and 0xA0 NBSP) at boundary offsets.
+            if matches!(
+                len,
+                0 | 1 | 2 | 3 | 4 | 7 | 8 | 9 | 15 | 16 | 17 | 24 | 25 | 32 | 33
+            ) {
+                for byte in 0u8..=255 {
+                    let mut input = prefix.clone();
+                    input.push(byte);
+                    input.extend_from_slice(b"   0");
+                    let r_slice = serde_json::from_slice::<Value>(&input);
+                    let r_reader = serde_json::from_reader::<_, Value>(&input[..]);
+                    match (r_slice, r_reader) {
+                        (Ok(a), Ok(b)) => assert_eq!(a, b),
+                        (Err(a), Err(b)) => {
+                            assert_eq!(a.line(), b.line());
+                            assert_eq!(a.column(), b.column());
+                            assert_eq!(a.to_string(), b.to_string());
+                        }
+                        _ => panic!("slice vs reader mismatch at len={len}, byte={byte:#04x}"),
+                    }
+                }
+            }
+        }
+    }
+
+    // StreamDeserializer with long space/tab/CRLF runs and trailing whitespace.
+    let stream_input =
+        " \t\n\r 1\n                2\t\t\t\t\t\t\t\t\t3\r\n                        4   \t\n";
+    let items: Vec<i32> = Deserializer::from_str(stream_input)
+        .into_iter::<i32>()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(items, vec![1, 2, 3, 4]);
+}
+
+#[cfg(feature = "raw_value")]
+#[test]
+fn test_raw_value_whitespace_runs() {
+    let input = format!(
+        "{{\n{indent}\"a\": [\n{indent}    1,\n{indent}    2\n{indent}]\n}}",
+        indent = " ".repeat(24)
+    );
+    let raw_slice: &serde_json::value::RawValue = serde_json::from_slice(input.as_bytes()).unwrap();
+    let raw_str: &serde_json::value::RawValue = serde_json::from_str(&input).unwrap();
+    let raw_reader: Box<serde_json::value::RawValue> =
+        serde_json::from_reader(input.as_bytes()).unwrap();
+    assert_eq!(raw_slice.get(), input);
+    assert_eq!(raw_str.get(), input);
+    assert_eq!(raw_reader.get(), input);
+}
