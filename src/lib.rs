@@ -443,6 +443,7 @@ mod iter;
 mod lexical;
 mod number;
 mod read;
+mod scratch;
 
 #[cfg(feature = "raw_value")]
 mod raw;
