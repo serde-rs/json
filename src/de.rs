@@ -1492,6 +1492,7 @@ macro_rules! check_recursion {
         if_checking_recursion_limit! {
             $this.remaining_depth -= 1;
             if $this.remaining_depth == 0 {
+                $this.remaining_depth += 1;
                 return Err($this.peek_error(ErrorCode::RecursionLimitExceeded));
             }
         }
