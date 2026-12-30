@@ -1946,6 +1946,21 @@ fn test_stack_overflow() {
 }
 
 #[test]
+fn test_recursion_limit_after_error() {
+    let brackets = "[".repeat(254) + &"]".repeat(254);
+    let mut de = Deserializer::from_str(&brackets);
+
+    let err = Value::deserialize(&mut de).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "recursion limit exceeded at line 1 column 128"
+    );
+
+    // The rejected '[' is still the start of a valid 127-level array.
+    Value::deserialize(&mut de).unwrap();
+}
+
+#[test]
 #[cfg(feature = "unbounded_depth")]
 fn test_disable_recursion_limit() {
     let brackets: String = iter::repeat('[')
