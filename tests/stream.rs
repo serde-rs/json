@@ -157,6 +157,7 @@ fn test_json_stream_invalid_literal() {
     test_stream!(data, Value, |stream| {
         let second = stream.next().unwrap().unwrap_err();
         assert_eq!(second.to_string(), "trailing characters at line 1 column 5");
+        assert!(stream.next().is_none());
     });
 }
 
@@ -167,6 +168,7 @@ fn test_json_stream_invalid_number() {
     test_stream!(data, Value, |stream| {
         let second = stream.next().unwrap().unwrap_err();
         assert_eq!(second.to_string(), "trailing characters at line 1 column 2");
+        assert!(stream.next().is_none());
     });
 }
 
