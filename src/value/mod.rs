@@ -967,6 +967,12 @@ mod ser;
 /// Convert a `T` into `serde_json::Value` which is an enum that can represent
 /// any valid JSON data.
 ///
+/// By default, `to_value` sorts object keys. For example, if a struct
+/// serializes its fields in the order `z`, `a`, writing the resulting `Value`
+/// produces the keys in the order `a`, `z`. To preserve the original order,
+/// enable the `preserve_order` feature or pass the struct directly to
+/// `serde_json::to_writer`.
+///
 /// # Example
 ///
 /// ```
