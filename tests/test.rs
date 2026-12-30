@@ -876,6 +876,47 @@ fn test_negative_zero_value() {
 }
 
 #[test]
+fn test_f64_overflow_boundary() {
+    for input in [
+        "1.7976931348623158e308",
+        "-1.7976931348623158e308",
+        "179769313486231580000e288",
+        "1.7976931348623158079e308",
+        "1.79769313486231580793e308",
+    ] {
+        assert_eq!(
+            from_str::<f64>(input).unwrap(),
+            input.parse::<f64>().unwrap()
+        );
+    }
+
+    // The exact midpoint 2^1024 - 2^970 rounds to infinity. One integer
+    // below it still rounds to f64::MAX.
+    let prefix = "1797693134862315807937289714053034150799341327100378269361737789\
+                  8044496829276475094664901797758720709633028641669288791094655554\
+                  7851940402630657488671505820681908902000708383676273854845817711\
+                  5317644757302700698555713669596228429148198608349364752927190741\
+                  6844436551070434271155969950809304288017790417449779";
+    let below = format!("{}1", prefix);
+    let midpoint = format!("{}2", prefix);
+    assert_eq!(from_str::<f64>(&below).unwrap(), f64::MAX);
+
+    for input in [
+        midpoint.as_str(),
+        "1.79769313486231581e308",
+        "-1.7976931348623159e308",
+        "1.79769313486231580794e308",
+        "1797693134862315807938e287",
+    ] {
+        let err = from_str::<f64>(input).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("number out of range at line 1 column {}", input.len())
+        );
+    }
+}
+
+#[test]
 fn test_parse_f64() {
     test_parse_ok(vec![
         ("0.0", 0.0f64),
