@@ -2651,7 +2651,10 @@ fn test_nested_fake_raw_value() {
     }
 
     let err = serde_json::from_str::<Value>(&nested).unwrap_err();
-    assert_eq!(err.to_string(), "unsupported nesting of RawValue at line 1 column 122");
+    assert_eq!(
+        err.to_string(),
+        "unsupported nesting of RawValue at line 1 column 122",
+    );
 }
 
 #[test]
