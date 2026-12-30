@@ -35,6 +35,24 @@ pub trait Read<'de>: private::Sealed {
     #[doc(hidden)]
     fn discard(&mut self);
 
+    /// Skips JSON whitespace (`' '`, `'\n'`, `'\t'`, `'\r'`) and returns the
+    /// first non-whitespace byte without consuming it, or `None` if EOF is
+    /// encountered.
+    #[doc(hidden)]
+    #[inline]
+    fn parse_whitespace(&mut self) -> Result<Option<u8>> {
+        loop {
+            match tri!(self.peek()) {
+                Some(b' ' | b'\n' | b'\t' | b'\r') => {
+                    self.discard();
+                }
+                other => {
+                    return Ok(other);
+                }
+            }
+        }
+    }
+
     /// Position of the most recent call to next().
     ///
     /// The most recent call was probably next() and not peek(), but this method
@@ -515,6 +533,56 @@ impl<'a> SliceRead<'a> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn skip_whitespace_swar(&mut self) -> Option<u8> {
+        #[cfg(fast_arithmetic = "64")]
+        type Chunk = u64;
+        #[cfg(fast_arithmetic = "32")]
+        type Chunk = u32;
+
+        // Broadcast constant: Chunk::MAX / 255 = 0x0101_0101_0101_0101 (u64)
+        // or 0x0101_0101 (u32). Multiplying by a byte `b` (0..=255) repeats `b`
+        // in every lane with no overflow (`255 * (Chunk::MAX / 255) == Chunk::MAX`).
+        // Loading chunks with `from_le_bytes` places byte `k` in bits `8*k..8*k+8`
+        // on both little-endian and big-endian targets, so for `diff = word ^ fill`:
+        //   - `diff == 0` iff every byte in the chunk equals `b`
+        //   - `diff != 0` has `diff.trailing_zeros() / 8` equal to the smallest lane
+        //     index differing from `b`. Since `rest[0] == b`, lane 0 of `diff` is 0,
+        //     so `diff.trailing_zeros() >= 8` and `offset >= 1` on every SWAR step.
+        const STEP: usize = mem::size_of::<Chunk>();
+        const ONE_BYTES: Chunk = Chunk::MAX / 255;
+
+        let mut i = self.index;
+        while let Some(rest) = self.slice.get(i..) {
+            let b = match rest.first() {
+                Some(&b) => b,
+                None => break,
+            };
+            if !is_whitespace(b) {
+                self.index = i;
+                return Some(b);
+            }
+            if rest.len() >= STEP {
+                let fill = ONE_BYTES * Chunk::from(b);
+                let mut offset = 0;
+                for chunk in rest.chunks_exact(STEP) {
+                    let diff = Chunk::from_le_bytes(chunk.try_into().unwrap()) ^ fill;
+                    if diff != 0 {
+                        offset += diff.trailing_zeros() as usize / 8;
+                        break;
+                    }
+                    offset += STEP;
+                }
+                i += offset;
+            } else {
+                i += 1;
+            }
+        }
+        self.index = i;
+        None
+    }
+
     /// The big optimization here over IoRead is that if the string contains no
     /// backslash escape sequences, the returned &str is a slice of the raw JSON
     /// data so we avoid copying into the scratch space.
@@ -595,6 +663,28 @@ impl<'a> Read<'a> for SliceRead<'a> {
     #[inline]
     fn discard(&mut self) {
         self.index += 1;
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn parse_whitespace(&mut self) -> Result<Option<u8>> {
+        let i = self.index;
+        if let Some(&b0) = self.slice.get(i) {
+            if !is_whitespace(b0) {
+                return Ok(Some(b0));
+            }
+            let i1 = i + 1;
+            if let Some(&b1) = self.slice.get(i1) {
+                if !is_whitespace(b1) {
+                    self.index = i1;
+                    return Ok(Some(b1));
+                }
+                self.index = i1;
+                return Ok(self.skip_whitespace_swar());
+            }
+            self.index = i1;
+        }
+        Ok(None)
     }
 
     fn position(&self) -> Position {
@@ -759,6 +849,12 @@ impl<'a> Read<'a> for StrRead<'a> {
         self.delegate.discard();
     }
 
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn parse_whitespace(&mut self) -> Result<Option<u8>> {
+        self.delegate.parse_whitespace()
+    }
+
     fn position(&self) -> Position {
         self.delegate.position()
     }
@@ -840,6 +936,12 @@ where
         R::discard(self);
     }
 
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn parse_whitespace(&mut self) -> Result<Option<u8>> {
+        R::parse_whitespace(self)
+    }
+
     fn position(&self) -> Position {
         R::position(self)
     }
@@ -897,6 +999,11 @@ where
 pub trait Fused: private::Sealed {}
 impl<'a> Fused for SliceRead<'a> {}
 impl<'a> Fused for StrRead<'a> {}
+
+#[inline]
+fn is_whitespace(ch: u8) -> bool {
+    matches!(ch, b' ' | b'\n' | b'\t' | b'\r')
+}
 
 fn is_escape(ch: u8, including_control_characters: bool) -> bool {
     ch == b'"' || ch == b'\\' || (including_control_characters && ch < 0x20)
