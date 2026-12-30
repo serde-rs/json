@@ -2599,7 +2599,11 @@ where
                         if self_delineated_value {
                             Ok(value)
                         } else {
-                            self.peek_end_of_value().map(|()| value)
+                            let end = self.peek_end_of_value();
+                            if end.is_err() {
+                                self.de.read.set_failed(&mut self.failed);
+                            }
+                            end.map(|()| value)
                         }
                     }
                     Err(e) => {
