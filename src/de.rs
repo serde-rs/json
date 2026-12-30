@@ -540,13 +540,14 @@ impl<'de, R: Read<'de>> Deserializer<R> {
             let digit = (c - b'0') as u64;
 
             if overflow!(significand * 10 + digit, u64::MAX) {
-                let exponent = exponent_before_decimal_point + exponent_after_decimal_point;
+               let exponent = exponent_before_decimal_point
+                        .saturating_add(exponent_after_decimal_point);
                 return self.parse_decimal_overflow(positive, significand, exponent);
             }
 
             self.eat_char();
             significand = significand * 10 + digit;
-            exponent_after_decimal_point -= 1;
+           exponent_after_decimal_point = exponent_after_decimal_point.saturating_sub(1);
         }
 
         // Error if there is not at least one digit after the decimal point.
@@ -557,7 +558,8 @@ impl<'de, R: Read<'de>> Deserializer<R> {
             }
         }
 
-        let exponent = exponent_before_decimal_point + exponent_after_decimal_point;
+       let exponent = exponent_before_decimal_point
+             .saturating_add(exponent_after_decimal_point);
         match tri!(self.peek_or_null()) {
             b'e' | b'E' => self.parse_exponent(positive, significand, exponent),
             _ => self.f64_from_parts(positive, significand, exponent),
