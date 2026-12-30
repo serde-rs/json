@@ -603,6 +603,24 @@ macro_rules! deserialize_number {
             visitor.$visit(tri!(self.n.parse().map_err(|_| invalid_number())))
         }
     };
+
+    ($deserialize:ident => $visit:ident, $as:ident) => {
+        #[cfg(not(feature = "arbitrary_precision"))]
+        fn $deserialize<V>(self, visitor: V) -> Result<V::Value, Error>
+        where
+            V: Visitor<'de>,
+        {
+            self.deserialize_any(visitor)
+        }
+
+        #[cfg(feature = "arbitrary_precision")]
+        fn $deserialize<V>(self, visitor: V) -> Result<V::Value, Error>
+        where
+            V: de::Visitor<'de>,
+        {
+            visitor.$visit(tri!(self.$as().ok_or_else(invalid_number)))
+        }
+    };
 }
 
 impl<'de> Deserializer<'de> for Number {
@@ -620,8 +638,8 @@ impl<'de> Deserializer<'de> for Number {
     deserialize_number!(deserialize_u32 => visit_u32);
     deserialize_number!(deserialize_u64 => visit_u64);
     deserialize_number!(deserialize_u128 => visit_u128);
-    deserialize_number!(deserialize_f32 => visit_f32);
-    deserialize_number!(deserialize_f64 => visit_f64);
+    deserialize_number!(deserialize_f32 => visit_f32, as_f32);
+    deserialize_number!(deserialize_f64 => visit_f64, as_f64);
 
     forward_to_deserialize_any! {
         bool char str string bytes byte_buf option unit unit_struct
@@ -645,8 +663,8 @@ impl<'de> Deserializer<'de> for &Number {
     deserialize_number!(deserialize_u32 => visit_u32);
     deserialize_number!(deserialize_u64 => visit_u64);
     deserialize_number!(deserialize_u128 => visit_u128);
-    deserialize_number!(deserialize_f32 => visit_f32);
-    deserialize_number!(deserialize_f64 => visit_f64);
+    deserialize_number!(deserialize_f32 => visit_f32, as_f32);
+    deserialize_number!(deserialize_f64 => visit_f64, as_f64);
 
     forward_to_deserialize_any! {
         bool char str string bytes byte_buf option unit unit_struct
