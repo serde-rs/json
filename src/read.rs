@@ -223,12 +223,16 @@ where
         &'s mut self,
         scratch: &'s mut Vec<u8>,
         validate: bool,
+        check_utf8: bool,
         result: F,
     ) -> Result<T>
     where
         T: 's,
         F: FnOnce(&'s Self, &'s [u8]) -> Result<T>,
     {
+        // Index in the scratch space where the bytes of the raw segment that
+        // started after the most recent escape sequence begin.
+        let mut segment_start = 0;
         loop {
             let ch = tri!(next_or_eof(self));
             if !is_escape(ch, true) {
@@ -240,7 +244,23 @@ where
                     return result(self, scratch);
                 }
                 b'\\' => {
+                    if check_utf8 {
+                        if let Err(err) = str::from_utf8(&scratch[segment_start..]) {
+                            // Bytes between the start of the segment and the
+                            // first invalid one are counted from the reader's
+                            // current position, which is just past the
+                            // backslash.
+                            let back = (scratch.len() - segment_start) - err.valid_up_to();
+                            let position = self.position();
+                            return Err(Error::syntax(
+                                ErrorCode::InvalidUnicodeCodePoint,
+                                position.line,
+                                position.column.saturating_sub(back),
+                            ));
+                        }
+                    }
                     tri!(parse_escape(self, validate, scratch));
+                    segment_start = scratch.len();
                 }
                 _ => {
                     if validate {
@@ -337,7 +357,7 @@ where
     }
 
     fn parse_str<'s>(&'s mut self, scratch: &'s mut Vec<u8>) -> Result<Reference<'de, 's, str>> {
-        self.parse_str_bytes(scratch, true, as_str)
+        self.parse_str_bytes(scratch, true, true, as_str)
             .map(Reference::Copied)
     }
 
@@ -345,7 +365,7 @@ where
         &'s mut self,
         scratch: &'s mut Vec<u8>,
     ) -> Result<Reference<'de, 's, [u8]>> {
-        self.parse_str_bytes(scratch, false, |_, bytes| Ok(bytes))
+        self.parse_str_bytes(scratch, false, false, |_, bytes| Ok(bytes))
             .map(Reference::Copied)
     }
 
@@ -522,6 +542,7 @@ impl<'a> SliceRead<'a> {
         &'s mut self,
         scratch: &'s mut Vec<u8>,
         validate: bool,
+        check_utf8: bool,
         result: F,
     ) -> Result<Reference<'a, 's, T>>
     where
@@ -552,6 +573,20 @@ impl<'a> SliceRead<'a> {
                 }
                 b'\\' => {
                     scratch.extend_from_slice(&self.slice[start..self.index]);
+                    if check_utf8 {
+                        if let Err(err) = str::from_utf8(&self.slice[start..self.index]) {
+                            let at = cmp::min(
+                                start.saturating_add(err.valid_up_to()).saturating_add(1),
+                                self.slice.len(),
+                            );
+                            let position = self.position_of_index(at);
+                            return Err(Error::syntax(
+                                ErrorCode::InvalidUnicodeCodePoint,
+                                position.line,
+                                position.column,
+                            ));
+                        }
+                    }
                     self.index += 1;
                     tri!(parse_escape(self, validate, scratch));
                     start = self.index;
@@ -612,14 +647,14 @@ impl<'a> Read<'a> for SliceRead<'a> {
     }
 
     fn parse_str<'s>(&'s mut self, scratch: &'s mut Vec<u8>) -> Result<Reference<'a, 's, str>> {
-        self.parse_str_bytes(scratch, true, as_str)
+        self.parse_str_bytes(scratch, true, true, as_str)
     }
 
     fn parse_str_raw<'s>(
         &'s mut self,
         scratch: &'s mut Vec<u8>,
     ) -> Result<Reference<'a, 's, [u8]>> {
-        self.parse_str_bytes(scratch, false, |_, bytes| Ok(bytes))
+        self.parse_str_bytes(scratch, false, false, |_, bytes| Ok(bytes))
     }
 
     fn ignore_str(&mut self) -> Result<()> {
@@ -772,12 +807,13 @@ impl<'a> Read<'a> for StrRead<'a> {
     }
 
     fn parse_str<'s>(&'s mut self, scratch: &'s mut Vec<u8>) -> Result<Reference<'a, 's, str>> {
-        self.delegate.parse_str_bytes(scratch, true, |_, bytes| {
-            // The deserialization input came in as &str with a UTF-8 guarantee,
-            // and the \u-escapes are checked along the way, so don't need to
-            // check here.
-            Ok(unsafe { str::from_utf8_unchecked(bytes) })
-        })
+        self.delegate
+            .parse_str_bytes(scratch, true, false, |_, bytes| {
+                // The deserialization input came in as &str with a UTF-8 guarantee,
+                // and the \u-escapes are checked along the way, so don't need to
+                // check here.
+                Ok(unsafe { str::from_utf8_unchecked(bytes) })
+            })
     }
 
     fn parse_str_raw<'s>(
