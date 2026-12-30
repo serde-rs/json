@@ -461,6 +461,48 @@ impl<'de> Deserialize<'de> for RawKey {
     }
 }
 
+#[cfg(feature = "std")]
+mod validated {
+    use core::cell::Cell;
+    use core::ptr;
+
+    std::thread_local! {
+        // MSRV 1.71 does not support `const { ... }` in `thread_local!`.
+        #[allow(clippy::missing_const_for_thread_local)]
+        static VALIDATED_RAW_VALUE: Cell<(*const u8, usize)> = Cell::new((ptr::null(), 0));
+    }
+
+    pub(crate) struct ValidatedRawGuard {
+        prev: (*const u8, usize),
+    }
+
+    impl Drop for ValidatedRawGuard {
+        fn drop(&mut self) {
+            VALIDATED_RAW_VALUE.with(|cell| cell.set(self.prev));
+        }
+    }
+
+    pub(crate) fn enter_validated_raw_value(raw: &str) -> ValidatedRawGuard {
+        let next = (raw.as_ptr(), raw.len());
+        let prev = VALIDATED_RAW_VALUE.with(|cell| cell.replace(next));
+        ValidatedRawGuard { prev }
+    }
+
+    pub(crate) fn take_validated_raw_value(s: &str) -> bool {
+        VALIDATED_RAW_VALUE.with(|cell| {
+            if cell.get() == (s.as_ptr(), s.len()) {
+                cell.set((ptr::null(), 0));
+                true
+            } else {
+                false
+            }
+        })
+    }
+}
+
+#[cfg(feature = "std")]
+pub(crate) use self::validated::enter_validated_raw_value;
+
 pub struct ReferenceFromString;
 
 impl<'de> DeserializeSeed<'de> for ReferenceFromString {
@@ -485,6 +527,10 @@ impl<'de> Visitor<'de> for ReferenceFromString {
     where
         E: de::Error,
     {
+        #[cfg(feature = "std")]
+        if self::validated::take_validated_raw_value(s) {
+            return Ok(RawValue::from_already_validated_borrowed(s));
+        }
         RawValue::from_borrowed(s).map_err(de::Error::custom)
     }
 }
@@ -513,6 +559,12 @@ impl<'de> Visitor<'de> for BoxedFromString {
     where
         E: de::Error,
     {
+        #[cfg(feature = "std")]
+        if self::validated::take_validated_raw_value(s) {
+            return Ok(RawValue::from_already_validated_owned(
+                s.to_owned().into_boxed_str(),
+            ));
+        }
         RawValue::from_owned(s.to_owned().into_boxed_str()).map_err(de::Error::custom)
     }
 
