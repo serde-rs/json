@@ -2179,8 +2179,7 @@ where
     W: io::Write,
     T: ?Sized + Serialize,
 {
-    let mut ser = Serializer::new(writer);
-    value.serialize(&mut ser)
+    to_writer_with_formatter(writer, value, CompactFormatter)
 }
 
 /// Serialize the given data structure as pretty-printed JSON into the I/O
@@ -2199,8 +2198,23 @@ where
     W: io::Write,
     T: ?Sized + Serialize,
 {
-    let mut ser = Serializer::pretty(writer);
-    value.serialize(&mut ser)
+    to_writer_with_formatter(writer, value, PrettyFormatter::new())
+}
+
+/// Serialize a value into an I/O stream using a custom [`Formatter`].
+///
+/// # Errors
+///
+/// Returns an error if serialization, formatting, or writing fails.
+#[inline]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+pub fn to_writer_with_formatter<W, T, F>(writer: W, value: &T, formatter: F) -> Result<()>
+where
+    W: io::Write,
+    T: ?Sized + Serialize,
+    F: Formatter,
+{
+    value.serialize(&mut Serializer::with_formatter(writer, formatter))
 }
 
 /// Serialize the given data structure as a JSON byte vector.
@@ -2214,9 +2228,7 @@ pub fn to_vec<T>(value: &T) -> Result<Vec<u8>>
 where
     T: ?Sized + Serialize,
 {
-    let mut writer = Vec::with_capacity(128);
-    tri!(to_writer(&mut writer, value));
-    Ok(writer)
+    to_vec_with_formatter(value, CompactFormatter)
 }
 
 /// Serialize the given data structure as a pretty-printed JSON byte vector.
@@ -2230,8 +2242,23 @@ pub fn to_vec_pretty<T>(value: &T) -> Result<Vec<u8>>
 where
     T: ?Sized + Serialize,
 {
+    to_vec_with_formatter(value, PrettyFormatter::new())
+}
+
+/// Serialize a value into a byte vector using a custom [`Formatter`].
+///
+/// # Errors
+///
+/// Returns an error if serialization or formatting fails.
+#[inline]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+pub fn to_vec_with_formatter<T, F>(value: &T, formatter: F) -> Result<Vec<u8>>
+where
+    T: ?Sized + Serialize,
+    F: Formatter,
+{
     let mut writer = Vec::with_capacity(128);
-    tri!(to_writer_pretty(&mut writer, value));
+    tri!(to_writer_with_formatter(&mut writer, value, formatter));
     Ok(writer)
 }
 
@@ -2271,6 +2298,34 @@ where
         String::from_utf8_unchecked(vec)
     };
     Ok(string)
+}
+
+/// Serialize a value into a string using a custom [`Formatter`].
+///
+/// ```
+/// use serde_json::ser::PrettyFormatter;
+///
+/// let formatter = PrettyFormatter::with_indent(b"\t");
+/// let json = serde_json::to_string_with_formatter(&[1, 2], formatter)?;
+/// assert_eq!(json, "[\n\t1,\n\t2\n]");
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns an error if serialization or formatting fails, or if the formatter
+/// writes bytes that are not valid UTF-8. Use [`to_vec_with_formatter`] to
+/// receive those bytes directly.
+#[inline]
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+pub fn to_string_with_formatter<T, F>(value: &T, formatter: F) -> Result<String>
+where
+    T: ?Sized + Serialize,
+    F: Formatter,
+{
+    let vec = tri!(to_vec_with_formatter(value, formatter));
+    String::from_utf8(vec).map_err(ser::Error::custom)
 }
 
 fn indent<W>(wr: &mut W, n: usize, s: &[u8]) -> io::Result<()>

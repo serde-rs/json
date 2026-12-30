@@ -408,7 +408,10 @@ pub use crate::ser::{to_string, to_string_pretty, to_vec, to_vec_pretty};
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 #[doc(inline)]
-pub use crate::ser::{to_writer, to_writer_pretty, Serializer};
+pub use crate::ser::{
+    to_string_with_formatter, to_vec_with_formatter, to_writer, to_writer_pretty,
+    to_writer_with_formatter, Serializer,
+};
 #[doc(inline)]
 pub use crate::value::{from_value, to_value, Map, Number, Value};
 
