@@ -265,6 +265,16 @@ macro_rules! json_internal {
         $crate::Value::Object($crate::Map::new())
     };
 
+    ({ $($key:literal : $value:tt),+ $(,)? }) => {
+        $crate::Value::Object({
+            let mut object = $crate::Map::new();
+            $(
+                let _ = object.insert($key.into(), $crate::json_internal!($value));
+            )*
+            object
+        })
+    };
+
     ({ $($tt:tt)+ }) => {
         $crate::Value::Object({
             let mut object = $crate::Map::new();
