@@ -350,9 +350,69 @@ where
     }
 
     fn ignore_str(&mut self) -> Result<()> {
+        // Validate UTF-8 while skipping, so that a skipped string is held to
+        // the same standard as a string that is deserialized. The state is
+        // the number of continuation bytes still expected, the range allowed
+        // for the next continuation byte, and the position of the first byte
+        // of the current multi-byte sequence (for error reporting).
+        let mut utf8_need = 0u8;
+        let mut utf8_lo = 0x80u8;
+        let mut utf8_hi = 0xBFu8;
+        let mut utf8_seq_line = 1usize;
+        let mut utf8_seq_col = 0usize;
+
         loop {
             let ch = tri!(next_or_eof(self));
+            if utf8_need > 0 {
+                if ch < 0x20 {
+                    return error(self, ErrorCode::ControlCharacterWhileParsingString);
+                }
+                if !(utf8_lo..=utf8_hi).contains(&ch) {
+                    return Err(Error::syntax(
+                        ErrorCode::InvalidUnicodeCodePoint,
+                        utf8_seq_line,
+                        utf8_seq_col,
+                    ));
+                }
+                utf8_need -= 1;
+                utf8_lo = 0x80;
+                utf8_hi = 0xBF;
+                continue;
+            }
             if !is_escape(ch, true) {
+                if ch >= 0x80 {
+                    let position = self.position();
+                    utf8_seq_line = position.line;
+                    utf8_seq_col = position.column;
+                    match ch {
+                        0xC2..=0xDF => utf8_need = 1,
+                        0xE0 => {
+                            utf8_need = 2;
+                            utf8_lo = 0xA0;
+                        }
+                        0xE1..=0xEC | 0xEE..=0xEF => utf8_need = 2,
+                        0xED => {
+                            utf8_need = 2;
+                            utf8_hi = 0x9F;
+                        }
+                        0xF0 => {
+                            utf8_need = 3;
+                            utf8_lo = 0x90;
+                        }
+                        0xF1..=0xF3 => utf8_need = 3,
+                        0xF4 => {
+                            utf8_need = 3;
+                            utf8_hi = 0x8F;
+                        }
+                        _ => {
+                            return Err(Error::syntax(
+                                ErrorCode::InvalidUnicodeCodePoint,
+                                utf8_seq_line,
+                                utf8_seq_col,
+                            ));
+                        }
+                    }
+                }
                 continue;
             }
             match ch {
@@ -623,25 +683,7 @@ impl<'a> Read<'a> for SliceRead<'a> {
     }
 
     fn ignore_str(&mut self) -> Result<()> {
-        loop {
-            self.skip_to_escape(true);
-            if self.index == self.slice.len() {
-                return error(self, ErrorCode::EofWhileParsingString);
-            }
-            match self.slice[self.index] {
-                b'"' => {
-                    self.index += 1;
-                    return Ok(());
-                }
-                b'\\' => {
-                    self.index += 1;
-                    tri!(ignore_escape(self));
-                }
-                _ => {
-                    return error(self, ErrorCode::ControlCharacterWhileParsingString);
-                }
-            }
-        }
+        self.ignore_str_validating_utf8(true)
     }
 
     #[inline]
@@ -695,6 +737,57 @@ impl<'a> Read<'a> for SliceRead<'a> {
     #[cold]
     fn set_failed(&mut self, _failed: &mut bool) {
         self.slice = &self.slice[..self.index];
+    }
+}
+
+impl<'a> SliceRead<'a> {
+    /// Like `Read::ignore_str`, but optionally elides UTF-8 validation.
+    /// `StrRead` elides it because its input is already known to be UTF-8.
+    fn ignore_str_validating_utf8(&mut self, validate_utf8: bool) -> Result<()> {
+        // Index of the first byte of the current unescaped segment.
+        let mut start = self.index;
+        loop {
+            self.skip_to_escape(true);
+            if self.index == self.slice.len() {
+                return error(self, ErrorCode::EofWhileParsingString);
+            }
+            match self.slice[self.index] {
+                b'"' | b'\\' => {
+                    if validate_utf8 {
+                        tri!(self.validate_utf8_segment(start));
+                    }
+                    let is_quote = self.slice[self.index] == b'"';
+                    self.index += 1;
+                    if is_quote {
+                        return Ok(());
+                    }
+                    tri!(ignore_escape(self));
+                    start = self.index;
+                }
+                _ => {
+                    return error(self, ErrorCode::ControlCharacterWhileParsingString);
+                }
+            }
+        }
+    }
+
+    /// Validate the unescaped segment `self.slice[start..self.index]` as
+    /// UTF-8, so that a skipped string is held to the same standard as a
+    /// string that is deserialized. Segments are delimited by ASCII bytes
+    /// (quote or backslash), which cannot occur inside a multi-byte UTF-8
+    /// sequence, so each segment can be validated independently.
+    fn validate_utf8_segment(&mut self, start: usize) -> Result<()> {
+        let segment = &self.slice[start..self.index];
+        if segment.is_ascii() {
+            return Ok(());
+        }
+        match str::from_utf8(segment) {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                self.index = start + err.valid_up_to() + 1;
+                error(self, ErrorCode::InvalidUnicodeCodePoint)
+            }
+        }
     }
 }
 
@@ -788,7 +881,8 @@ impl<'a> Read<'a> for StrRead<'a> {
     }
 
     fn ignore_str(&mut self) -> Result<()> {
-        self.delegate.ignore_str()
+        // The input is a &str, so it is already known to be valid UTF-8.
+        self.delegate.ignore_str_validating_utf8(false)
     }
 
     fn decode_hex_escape(&mut self) -> Result<u16> {
