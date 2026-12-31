@@ -1170,6 +1170,82 @@ fn test_parse_string() {
 }
 
 #[test]
+fn test_ignored_string_invalid_utf8() {
+    // A skipped string (IgnoredAny, or an unknown struct field) must be
+    // valid UTF-8, just like a string that is deserialized.
+    let invalid: &[(&[u8], &str)] = &[
+        (b"\"a\xffb\"", "invalid unicode code point at line 1 column 3"),
+        (b"\"\xc3\x28\"", "invalid unicode code point at line 1 column 2"),
+        // Overlong encodings.
+        (b"\"\xc0\x80\"", "invalid unicode code point at line 1 column 2"),
+        (
+            b"\"\xe0\x9f\xbf\"",
+            "invalid unicode code point at line 1 column 2",
+        ),
+        (
+            b"\"\xf0\x8f\xbf\xbf\"",
+            "invalid unicode code point at line 1 column 2",
+        ),
+        // UTF-8 encoding of a surrogate.
+        (
+            b"\"\xed\xa0\x80\"",
+            "invalid unicode code point at line 1 column 2",
+        ),
+        // Above U+10FFFF.
+        (
+            b"\"\xf4\x90\x80\x80\"",
+            "invalid unicode code point at line 1 column 2",
+        ),
+        // Truncated sequence at the closing quote and before an escape.
+        (b"\"\xe2\x82\"", "invalid unicode code point at line 1 column 2"),
+        (
+            b"\"\xe2\x82\\n\"",
+            "invalid unicode code point at line 1 column 2",
+        ),
+        // Invalid UTF-8 in a skipped object value.
+        (
+            b"{\"a\":1,\"b\":\"x\xffy\"}",
+            "invalid unicode code point at line 1 column 14",
+        ),
+    ];
+    for &(s, err) in invalid {
+        test_parse_err!(from_slice::<IgnoredAny>(s) => err);
+        test_parse_err!(from_reader::<_, IgnoredAny>(s) => err);
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct OneField {
+        a: i32,
+    }
+    test_parse_err!(
+        from_slice::<OneField>(b"{\"a\":1,\"b\":\"x\xffy\"}")
+            => "invalid unicode code point at line 1 column 14"
+    );
+    test_parse_err!(
+        from_reader::<_, OneField>(&b"{\"a\":1,\"b\":\"x\xffy\"}"[..])
+            => "invalid unicode code point at line 1 column 14"
+    );
+
+    // Valid multi-byte UTF-8 in a skipped string is still accepted,
+    // including the boundary code points of each sequence length.
+    let valid: &[&[u8]] = &[
+        "\"héllo😀\"".as_bytes(),
+        b"\"\xc2\x80\xdf\xbf\"",
+        b"\"\xe0\xa0\x80\xef\xbf\xbf\"",
+        b"\"\xf0\x90\x80\x80\xf4\x8f\xbf\xbf\"",
+        b"{\"a\":1,\"b\":\"caf\xc3\xa9 \\u00e9\"}",
+    ];
+    for &s in valid {
+        from_slice::<IgnoredAny>(s).unwrap();
+        from_reader::<_, IgnoredAny>(s).unwrap();
+    }
+    assert_eq!(
+        OneField { a: 1 },
+        from_slice::<OneField>(b"{\"a\":1,\"b\":\"caf\xc3\xa9\"}").unwrap()
+    );
+}
+
+#[test]
 fn test_parse_list() {
     test_parse_err::<Vec<f64>>(&[
         ("[", "EOF while parsing a list at line 1 column 1"),
