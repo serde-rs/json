@@ -4,8 +4,8 @@ error: no rules expected `~`
 4 |     json!({ "a" : ~ });
   |                   ^ no rules expected this token in macro call
   |
-note: while trying to match meta-variable `$e:expr`
+note: while trying to match `@`
  --> src/macros.rs
   |
-  |     ($e:expr , $($tt:tt)*) => {};
-  |      ^^^^^^^
+  |     (@array [$($elems:expr,)*]) => {
+  |      ^
