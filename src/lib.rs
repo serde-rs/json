@@ -153,6 +153,11 @@
 //! #
 //! # fn main() {
 //! #     typed_example().unwrap();
+//! #
+//! #     let extra = r#"{"name":"John Doe","age":43,"phones":[],"address":{}}"#;
+//! #     assert_eq!(serde_json::from_str::<Person>(extra).unwrap().age, 43);
+//! #     let missing = r#"{"name":"John Doe","phones":[]}"#;
+//! #     assert!(serde_json::from_str::<Person>(missing).is_err());
 //! # }
 //! ```
 //!
@@ -161,6 +166,14 @@
 //! automatically interpret the input data as a `Person` and produce informative
 //! error messages if the layout does not conform to what a `Person` is expected
 //! to look like.
+//!
+//! For example, omitting `age` is an error. If its type were `Option<u8>`, a
+//! missing `age` would deserialize as `None`. Adding `#[serde(default)]` to
+//! the `u8` field instead would give it a default value of `0`.
+//!
+//! Serde ignores unknown fields by default, so the `address` in the first JSON
+//! example would be ignored when deserializing into `Person`. To reject unknown
+//! fields, add `#[serde(deny_unknown_fields)]` to the struct.
 //!
 //! Any type that implements Serde's `Deserialize` trait can be deserialized
 //! this way. This includes built-in Rust standard library types like `Vec<T>`
