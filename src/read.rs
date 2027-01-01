@@ -931,6 +931,11 @@ where
 }
 
 fn as_str<'de, 's, R: Read<'de>>(read: &R, slice: &'s [u8]) -> Result<&'s str> {
+    // Most JSON strings are short and ASCII, where this is faster than from_utf8.
+    if slice.is_ascii() {
+        // SAFETY: ASCII is valid UTF-8.
+        return Ok(unsafe { str::from_utf8_unchecked(slice) });
+    }
     match str::from_utf8(slice) {
         Ok(s) => Ok(s),
         Err(err) => {
