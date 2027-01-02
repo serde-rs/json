@@ -1,5 +1,8 @@
 #![allow(clippy::assertions_on_result_states)]
 
+use serde::de::IgnoredAny;
+#[cfg(feature = "raw_value")]
+use serde_json::value::RawValue;
 use serde_json::{json, Deserializer, Value};
 
 // Rustfmt issue https://github.com/rust-lang-nursery/rustfmt/issues/2740
@@ -84,6 +87,15 @@ fn test_json_stream_truncated_decimal() {
         assert!(stream.next().unwrap().unwrap_err().is_eof());
         assert_eq!(stream.byte_offset(), 0);
     });
+    test_stream!(data, IgnoredAny, |stream| {
+        assert!(stream.next().unwrap().unwrap_err().is_eof());
+        assert_eq!(stream.byte_offset(), 0);
+    });
+    #[cfg(feature = "raw_value")]
+    test_stream!(data, Box<RawValue>, |stream| {
+        assert!(stream.next().unwrap().unwrap_err().is_eof());
+        assert_eq!(stream.byte_offset(), 0);
+    });
 }
 
 #[test]
@@ -94,16 +106,34 @@ fn test_json_stream_truncated_negative() {
         assert!(stream.next().unwrap().unwrap_err().is_eof());
         assert_eq!(stream.byte_offset(), 0);
     });
+    test_stream!(data, IgnoredAny, |stream| {
+        assert!(stream.next().unwrap().unwrap_err().is_eof());
+        assert_eq!(stream.byte_offset(), 0);
+    });
+    #[cfg(feature = "raw_value")]
+    test_stream!(data, Box<RawValue>, |stream| {
+        assert!(stream.next().unwrap().unwrap_err().is_eof());
+        assert_eq!(stream.byte_offset(), 0);
+    });
 }
 
 #[test]
 fn test_json_stream_truncated_exponent() {
-    let data = "{\"x\":4e";
-
-    test_stream!(data, Value, |stream| {
-        assert!(stream.next().unwrap().unwrap_err().is_eof());
-        assert_eq!(stream.byte_offset(), 0);
-    });
+    for data in ["{\"x\":4e", "{\"x\":4e+", "{\"x\":4e-"] {
+        test_stream!(data, Value, |stream| {
+            assert!(stream.next().unwrap().unwrap_err().is_eof());
+            assert_eq!(stream.byte_offset(), 0);
+        });
+        test_stream!(data, IgnoredAny, |stream| {
+            assert!(stream.next().unwrap().unwrap_err().is_eof());
+            assert_eq!(stream.byte_offset(), 0);
+        });
+        #[cfg(feature = "raw_value")]
+        test_stream!(data, Box<RawValue>, |stream| {
+            assert!(stream.next().unwrap().unwrap_err().is_eof());
+            assert_eq!(stream.byte_offset(), 0);
+        });
+    }
 }
 
 #[test]

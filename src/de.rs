@@ -1212,7 +1212,14 @@ impl<'de, R: Read<'de>> Deserializer<R> {
     }
 
     fn ignore_integer(&mut self) -> Result<()> {
-        match tri!(self.next_char_or_null()) {
+        let next = match tri!(self.next_char()) {
+            Some(b) => b,
+            None => {
+                return Err(self.error(ErrorCode::EofWhileParsingValue));
+            }
+        };
+
+        match next {
             b'0' => {
                 // There can be only one leading '0'.
                 if let b'0'..=b'9' = tri!(self.peek_or_null()) {
@@ -1246,7 +1253,10 @@ impl<'de, R: Read<'de>> Deserializer<R> {
         }
 
         if !at_least_one_digit {
-            return Err(self.peek_error(ErrorCode::InvalidNumber));
+            match tri!(self.peek()) {
+                Some(_) => return Err(self.peek_error(ErrorCode::InvalidNumber)),
+                None => return Err(self.peek_error(ErrorCode::EofWhileParsingValue)),
+            }
         }
 
         match tri!(self.peek_or_null()) {
@@ -1263,8 +1273,15 @@ impl<'de, R: Read<'de>> Deserializer<R> {
             _ => {}
         }
 
+        let next = match tri!(self.next_char()) {
+            Some(b) => b,
+            None => {
+                return Err(self.error(ErrorCode::EofWhileParsingValue));
+            }
+        };
+
         // Make sure a digit follows the exponent place.
-        match tri!(self.next_char_or_null()) {
+        match next {
             b'0'..=b'9' => {}
             _ => {
                 return Err(self.error(ErrorCode::InvalidNumber));
