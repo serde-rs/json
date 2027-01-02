@@ -811,6 +811,80 @@ fn test_parse_number_errors() {
 }
 
 #[test]
+fn test_ignore_number_errors() {
+    #[derive(Deserialize, Debug)]
+    struct Empty {}
+
+    let eof_cases = [
+        ("-", "EOF while parsing a value at line 1 column 1"),
+        ("0.", "EOF while parsing a value at line 1 column 2"),
+        ("1.", "EOF while parsing a value at line 1 column 2"),
+        ("1e", "EOF while parsing a value at line 1 column 2"),
+        ("1e+", "EOF while parsing a value at line 1 column 3"),
+        ("1e-", "EOF while parsing a value at line 1 column 3"),
+        ("1.0e", "EOF while parsing a value at line 1 column 4"),
+    ];
+
+    for (input, expected) in eof_cases {
+        for err in [
+            from_str::<IgnoredAny>(input).unwrap_err(),
+            from_slice::<IgnoredAny>(input.as_bytes()).unwrap_err(),
+            from_reader::<_, IgnoredAny>(input.as_bytes()).unwrap_err(),
+        ] {
+            assert!(err.is_eof(), "expected EOF for {input:?}, got {err:?}");
+            assert_eq!(err.to_string(), expected);
+        }
+
+        let wrapped = format!(r#"{{"x":{input}"#);
+        assert!(
+            from_str::<Empty>(&wrapped).unwrap_err().is_eof(),
+            "expected EOF for {wrapped:?}",
+        );
+
+        #[cfg(feature = "raw_value")]
+        {
+            for err in [
+                from_str::<&RawValue>(input).unwrap_err(),
+                from_str::<Box<RawValue>>(input).unwrap_err(),
+                from_slice::<&RawValue>(input.as_bytes()).unwrap_err(),
+                from_reader::<_, Box<RawValue>>(input.as_bytes()).unwrap_err(),
+                RawValue::from_string(input.to_owned()).unwrap_err(),
+            ] {
+                assert!(
+                    err.is_eof(),
+                    "expected EOF for RawValue {input:?}, got {err:?}"
+                );
+                assert_eq!(err.to_string(), expected);
+            }
+        }
+    }
+
+    let syntax_cases = [
+        ("-a", "invalid number at line 1 column 2"),
+        ("00", "invalid number at line 1 column 2"),
+        ("1.a", "invalid number at line 1 column 3"),
+        ("1.e1", "invalid number at line 1 column 3"),
+        ("1ea", "invalid number at line 1 column 3"),
+        ("1e+a", "invalid number at line 1 column 4"),
+        ("1e-a", "invalid number at line 1 column 4"),
+    ];
+
+    for (input, expected) in syntax_cases {
+        for err in [
+            from_str::<IgnoredAny>(input).unwrap_err(),
+            from_slice::<IgnoredAny>(input.as_bytes()).unwrap_err(),
+            from_reader::<_, IgnoredAny>(input.as_bytes()).unwrap_err(),
+        ] {
+            assert!(
+                err.is_syntax(),
+                "expected syntax error for {input:?}, got {err:?}"
+            );
+            assert_eq!(err.to_string(), expected);
+        }
+    }
+}
+
+#[test]
 fn test_parse_i64() {
     test_parse_ok(vec![
         ("-2", -2),
